@@ -1270,7 +1270,7 @@ func TestImprovedErrorContext(t *testing.T) {
 	_, err = Open(uriErrPath)
 	if err != nil {
 		uriLog := captureLog(err)
-		if !strings.Contains(uriLog, "dema_path: " + uriErrPath) {
+		if !strings.Contains(uriLog, "dema_path: "+uriErrPath) {
 			t.Fatalf("expected dema_path in error log:\n%s", uriLog)
 		}
 	}
@@ -1308,5 +1308,187 @@ func TestImprovedErrorContext(t *testing.T) {
 	selLog := captureLog(err)
 	if !strings.Contains(selLog, "dema_sql: SELECT") || !strings.Contains(selLog, "dema_table: dec_err_tbl") {
 		t.Fatalf("expected dema_sql and dema_table in Select decode error log:\n%s", selLog)
+	}
+}
+
+func TestBackup(t *testing.T) {
+	ctx := context.Background()
+
+	type backupRow struct {
+		ID   int    `db:"id,pk"`
+		Name string `db:"name"`
+	}
+
+	// 1. Backup from :memory: DB to a file (with spaces and '#' in filename) + progress callback
+	memDB, err := Open(":memory:", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer memDB.Close()
+
+	if err := memDB.RawExecute(ctx, "CREATE TABLE backup_rows (id INTEGER PRIMARY KEY, name TEXT);", false); err != nil {
+		t.Fatal(err)
+	}
+	memDB.Table[backupRow]("backup_rows", nil, nil, nil)
+	for i := 1; i <= 120; i++ {
+		if err := memDB.Insert(ctx, backupRow{ID: i, Name: strings.Repeat("a", 256)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	memBackupPath := filepath.Join(tmpDir, "mem copy #1.db")
+	var progressUpdates [][2]int
+	if err := memDB.BackupWithProgress(context.Background(), memBackupPath, func(copied, total int) {
+		progressUpdates = append(progressUpdates, [2]int{copied, total})
+	}, 1); err != nil {
+		t.Fatalf("mem BackupWithProgress failed: %v", err)
+	}
+	if len(progressUpdates) < 2 {
+		t.Fatalf("expected multiple progress callbacks with 1 page/step, got %+v", progressUpdates)
+	}
+	lastProg := progressUpdates[len(progressUpdates)-1]
+	if lastProg[1] == 0 || lastProg[0] != lastProg[1] {
+		t.Fatalf("expected final progress copied == total > 0, got %+v", progressUpdates)
+	}
+	for i := 1; i < len(progressUpdates); i++ {
+		if progressUpdates[i][0] < progressUpdates[i-1][0] {
+			t.Fatalf("expected monotonic copied pages, got %+v", progressUpdates)
+		}
+	}
+
+	// Verify zero leftover temp/sidecar files and verify restored contents + integrity
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "mem copy #1.db" {
+		t.Fatalf("expected single clean backup file, got %+v", entries)
+	}
+
+	restoredMem, err := Open(memBackupPath, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredMem.Table[backupRow]("backup_rows", nil, nil, nil)
+	cntMem, err := restoredMem.Count[backupRow]().Run(ctx, false)
+	if err != nil || cntMem != 120 {
+		_ = restoredMem.Close()
+		t.Fatalf("unexpected restored count: %d (%v)", cntMem, err)
+	}
+	check, err := restoredMem.RawQuery[string](ctx, "PRAGMA integrity_check;", false)
+	_ = restoredMem.Close()
+	if err != nil || len(check) != 1 || check[0] != "ok" {
+		t.Fatalf("integrity_check failed: %v (%+v)", err, check)
+	}
+
+	// 2. Online WAL disk backup while source DB handles concurrent reads + writes, producing a single .db file
+	srcDir := filepath.Join(tmpDir, "src")
+	dstDir := filepath.Join(tmpDir, "dst")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcPath := filepath.Join(srcDir, "live.db")
+	liveDB, err := Open(srcPath, 4, "_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveDB.Close()
+
+	if err := liveDB.RawExecute(ctx, "CREATE TABLE backup_rows (id INTEGER PRIMARY KEY, name TEXT);", false); err != nil {
+		t.Fatal(err)
+	}
+	liveDB.Table[backupRow]("backup_rows", nil, nil, nil)
+	for i := 1; i <= 50; i++ {
+		if err := liveDB.Insert(ctx, backupRow{ID: i, Name: "row"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	liveBackupPath := filepath.Join(dstDir, "live_backup.db")
+	var opWg sync.WaitGroup
+	opWg.Add(2)
+	go func() {
+		defer opWg.Done()
+		for i := 51; i <= 150; i++ {
+			if err := liveDB.Insert(ctx, backupRow{ID: i, Name: "concurrent"}); err != nil {
+				t.Errorf("concurrent insert failed: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer opWg.Done()
+		for i := 0; i < 30; i++ {
+			if _, err := liveDB.Count[backupRow]().Run(ctx, true); err != nil {
+				t.Errorf("concurrent read failed: %v", err)
+				return
+			}
+		}
+	}()
+
+	if err := liveDB.Backup(ctx, liveBackupPath); err != nil {
+		t.Fatalf("first live WAL Backup failed: %v", err)
+	}
+	opWg.Wait()
+
+	// Overwrite existing backup cleanly after concurrent operations finish
+	if err := liveDB.Backup(ctx, liveBackupPath); err != nil {
+		t.Fatalf("second live WAL Backup overwrite failed: %v", err)
+	}
+
+	// Ensure dstDir contains ONLY the single live_backup.db file (no -wal, -shm, -journal, or .tmp)
+	dstEntries, err := os.ReadDir(dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dstEntries) != 1 || dstEntries[0].Name() != "live_backup.db" {
+		t.Fatalf("expected only single .db file in backup dir, got %+v", dstEntries)
+	}
+
+	restoredLive, err := Open(liveBackupPath, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredLive.Table[backupRow]("backup_rows", nil, nil, nil)
+	cnt, err := restoredLive.Count[backupRow]().Run(ctx, false)
+	ic, icErr := restoredLive.RawQuery[string](ctx, "PRAGMA integrity_check;", false)
+	_ = restoredLive.Close()
+	if err != nil || cnt != 150 || icErr != nil || len(ic) != 1 || ic[0] != "ok" {
+		t.Fatalf("unexpected live backup result: cnt=%d err=%v ic=%v icErr=%v", cnt, err, ic, icErr)
+	}
+
+	// 3. Error & cancellation handling leaves existing backup intact and leaves no .tmp file behind
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := liveDB.Backup(canceledCtx, liveBackupPath); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if err := liveDB.Backup(ctx, ""); err == nil {
+		t.Fatal("expected error for empty backup path")
+	}
+	if err := liveDB.Backup(ctx, ":memory:"); err == nil {
+		t.Fatal("expected error for :memory: backup path")
+	}
+	if err := liveDB.Backup(ctx, tmpDir); err == nil {
+		t.Fatal("expected error for directory backup path")
+	}
+	if err := liveDB.Backup(ctx, filepath.Join(tmpDir, "missing_dir", "snap.db")); err == nil {
+		t.Fatal("expected error for missing parent directory")
+	}
+
+	var nilDB *DB
+	if err := nilDB.Backup(ctx, filepath.Join(tmpDir, "nil.db")); err == nil {
+		t.Fatal("expected error for nil DB")
+	}
+
+	if err := memDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := memDB.Backup(ctx, filepath.Join(tmpDir, "closed.db")); err == nil {
+		t.Fatal("expected error when backing up closed DB")
 	}
 }

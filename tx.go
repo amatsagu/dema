@@ -602,7 +602,7 @@ func (b *TxDeleteReturningBuilder[T]) Run(cache bool) ([]T, error) {
 func (tx *Tx) InsertInto[T any](rows ...T) TxInsertBuilder[T] {
 	return TxInsertBuilder[T]{
 		tx:      tx,
-		builder: tx.db.InsertInto[T](rows...),
+		builder: tx.db.InsertInto(rows...),
 	}
 }
 

@@ -1853,7 +1853,7 @@ func TestReturning(t *testing.T) {
 
 	// 1. InsertInto with Returning
 	u1 := User{Name: "Alice", Age: 30, Score: 95.5, Active: true}
-	inserted, err := db.InsertInto[User](u1).Returning().Run(ctx, true)
+	inserted, err := db.InsertInto(u1).Returning().Run(ctx, true)
 	if err != nil {
 		t.Fatalf("InsertInto Returning failed: %v", err)
 	}
@@ -1863,7 +1863,7 @@ func TestReturning(t *testing.T) {
 	aliceID := inserted[0].ID
 
 	// Check SQL output
-	insertSQL, err := db.InsertInto[User](u1).Returning().SQL()
+	insertSQL, err := db.InsertInto(u1).Returning().SQL()
 	if err != nil || !strings.Contains(insertSQL, "RETURNING") {
 		t.Fatalf("unexpected insert SQL: %v, %s", err, insertSQL)
 	}
@@ -1954,7 +1954,7 @@ func TestReturning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	txInserted, err := tx.InsertInto[User](User{Name: "TxAlice", Age: 22}).Returning().Run(true)
+	txInserted, err := tx.InsertInto(User{Name: "TxAlice", Age: 22}).Returning().Run(true)
 	if err != nil || len(txInserted) != 1 || txInserted[0].Name != "TxAlice" {
 		t.Fatalf("tx InsertInto Returning failed: %v, %+v", err, txInserted)
 	}

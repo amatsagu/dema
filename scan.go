@@ -566,9 +566,10 @@ func scanScalarReflect(v driver.Value, val reflect.Value) error {
 		val.SetBool(asBool(v))
 	case reflect.Slice:
 		elemKind := val.Type().Elem().Kind()
-		if elemKind == reflect.Int32 {
+		switch elemKind {
+		case reflect.Int32:
 			val.Set(reflect.ValueOf([]rune(asString(v))))
-		} else if elemKind == reflect.Uint8 {
+		case reflect.Uint8:
 			val.SetBytes(asBytes(v))
 		}
 	}

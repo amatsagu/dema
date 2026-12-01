@@ -1036,7 +1036,7 @@ func runInsert_Returning_Dema(b *testing.B, db *DB) {
 			Active: true,
 			Score:  95.5,
 		}
-		res, err := db.InsertInto[User](u).Returning().Run(ctx, true)
+		res, err := db.InsertInto(u).Returning().Run(ctx, true)
 		if err != nil || len(res) == 0 {
 			b.Fatalf("Insert Returning failed: %v", err)
 		}

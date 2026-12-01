@@ -57,6 +57,19 @@ db, _ := dema.Open("app.db", func(conn *sqlite3.SQLiteConn) error {
 db.Close()
 ```
 
+## Backup
+
+Create a consistent, atomic single-file online backup (including WAL or `:memory:` databases) while keeping the source database operational:
+
+```go
+err := db.Backup(ctx, "backups/app.db")
+
+// With progress callback (copiedPages, totalPages):
+err = db.BackupWithProgress(ctx, "backups/app.db", func(copied, total int) {
+    fmt.Printf("backup progress: %d/%d pages\n", copied, total)
+})
+```
+
 ## Model Definition
 
 ```go

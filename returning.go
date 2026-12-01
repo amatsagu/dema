@@ -574,11 +574,12 @@ func (b DeleteReturningBuilder[T]) executeWithConn(ctx context.Context, conn *po
 
 	if eq, ok := b.builder.cond.(fastEqualCondition); ok {
 		if col := table.findCol(eq.equalCol()); col != nil {
-			if b.numFields == 0 {
+			switch b.numFields {
+			case 0:
 				querySQL = col.deleteReturningAllSQL
 				colMap = nil
 				scratch.args = appendNamedArg(scratch.args, eq.equalArg())
-			} else if b.numFields == 1 {
+			case 1:
 				if b.col0 == col.name {
 					querySQL = col.deleteReturningSelfSQL
 					colMap = col.singleColMap
@@ -918,10 +919,11 @@ func (b InsertReturningBuilder[T]) executeWithConn(ctx context.Context, conn *po
 	var colMap []*colInfo
 	var useFastInsertPlan bool
 
-	if b.numFields == 0 {
+	switch b.numFields {
+	case 0:
 		useFastInsertPlan = true
 		colMap = nil
-	} else if b.numFields == 1 {
+	case 1:
 		if b.col0 == "" || b.col0 == "*" {
 			useFastInsertPlan = true
 			colMap = nil
@@ -936,7 +938,7 @@ func (b InsertReturningBuilder[T]) executeWithConn(ctx context.Context, conn *po
 			}
 			colMap = col.singleColMap
 		}
-	} else {
+	default:
 		var err error
 		colMap, _, err = parseReturningColNames(table, b.cols)
 		if err != nil {

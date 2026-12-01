@@ -901,15 +901,16 @@ func (t *tableInfo) getFastUpdateEqualSQL(numSets uint8, col0Name, col1Name, eqC
 		return ""
 	}
 	var key uint32
-	if numSets == 1 {
+	switch numSets {
+	case 1:
 		key = uint32(c0.colIdx) | (uint32(cEq.colIdx) << 16) | (1 << 24)
-	} else if numSets == 2 {
+	case 2:
 		c1 := t.findCol(col1Name)
 		if c1 == nil {
 			return ""
 		}
 		key = uint32(c0.colIdx) | (uint32(c1.colIdx) << 8) | (uint32(cEq.colIdx) << 16) | (2 << 24)
-	} else {
+	default:
 		return ""
 	}
 
@@ -970,15 +971,16 @@ func (t *tableInfo) getFastUpdateReturningEqualSQL(numSets uint8, col0Name, col1
 		return ""
 	}
 	var key uint32
-	if numSets == 1 {
+	switch numSets {
+	case 1:
 		key = uint32(c0.colIdx) | (uint32(cEq.colIdx) << 16) | (1 << 24)
-	} else if numSets == 2 {
+	case 2:
 		c1 := t.findCol(col1Name)
 		if c1 == nil {
 			return ""
 		}
 		key = uint32(c0.colIdx) | (uint32(c1.colIdx) << 8) | (uint32(cEq.colIdx) << 16) | (2 << 24)
-	} else {
+	default:
 		return ""
 	}
 
