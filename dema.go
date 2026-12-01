@@ -2,6 +2,8 @@ package dema
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -127,10 +129,18 @@ func Open(path string, opts ...any) (*DB, error) {
 
 	pool, err := newConnPool(dsn, poolSize, drv)
 	if err != nil {
-		return nil, lumo.WrapError(err).
-			Include("dema_table", "").
+		le := lumo.WrapError(err).
 			Include("dema_operation", "OPEN").
-			Include("dema_expected", "valid sqlite pool")
+			Include("dema_path", path).
+			Include("dema_pool_size", poolSize)
+		if dsn != path {
+			le.Include("dema_dsn", dsn)
+		}
+		hint, expected := diagnoseOpenError(path, dsn)
+		if hint != "" {
+			le.Include("dema_hint", hint)
+		}
+		return nil, le.Include("dema_expected", expected)
 	}
 
 	tablesMap := make(map[reflect.Type]*tableInfo)
@@ -153,7 +163,6 @@ func (db *DB) Close() error {
 
 	if err := db.pool.Close(); err != nil {
 		return lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "CLOSE").
 			Include("dema_expected", "successful pool closure")
 	}
@@ -198,11 +207,62 @@ func (db *DB) tableInfo(typ reflect.Type) *tableInfo {
 }
 
 func (db *DB) getTableInfo(typ reflect.Type) (*tableInfo, error) {
-	if info := db.tableInfo(typ); info != nil {
-		return info, nil
+	if typ != nil {
+		if info := db.tableInfo(typ); info != nil {
+			return info, nil
+		}
 	}
-	return nil, lumo.WrapString("table for type %s is not registered", typ.String()).
-		Include("dema_table", "").
+	typeName := "<nil>"
+	if typ != nil {
+		typeName = typ.String()
+	}
+	return nil, lumo.WrapString("table for type %s is not registered", typeName).
+		Include("dema_table", "(unregistered)").
+		Include("dema_type", typeName).
 		Include("dema_operation", "LOOKUP").
-		Include("dema_expected", "registered table")
+		Include("dema_expected", "table registered via db.Table[T](...)")
+}
+
+func diagnoseOpenError(path, dsn string) (hint, expected string) {
+	expected = "accessible database path and valid connection options"
+	if path == "" || path == ":memory:" || strings.Contains(dsn, "mode=memory") {
+		return "", expected
+	}
+
+	fsPath := path
+	if strings.HasPrefix(fsPath, "file:") {
+		fsPath = strings.TrimPrefix(fsPath, "file:")
+		if q := strings.IndexByte(fsPath, '?'); q >= 0 {
+			fsPath = fsPath[:q]
+		}
+	} else if strings.ContainsAny(fsPath, "?#") {
+		return "path contains '?' or '#' without a file: URI prefix; sqlite interprets those as URI query/fragment markers", "valid filesystem path or properly escaped file: URI"
+	}
+
+	if fsPath == "" {
+		return "", expected
+	}
+
+	if info, err := os.Stat(fsPath); err == nil && info.IsDir() {
+		return fmt.Sprintf("path %q is a directory, not a database file", fsPath), "database file path instead of a directory"
+	}
+
+	dir := filepath.Dir(fsPath)
+	if _, err := os.Stat(dir); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Sprintf("parent directory %q does not exist (sqlite does not create missing directories)", dir), "existing parent directory"
+		}
+		if os.IsPermission(err) {
+			return fmt.Sprintf("permission denied accessing directory %q", dir), "readable/writable parent directory"
+		}
+	}
+	return "", expected
+}
+
+func formatErrSQL(sql string) string {
+	const maxLen = 240
+	if len(sql) <= maxLen {
+		return sql
+	}
+	return sql[:maxLen] + "..."
 }

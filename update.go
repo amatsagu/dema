@@ -173,7 +173,8 @@ func (b UpdateBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn,
 					return lumo.WrapError(err).
 						Include("dema_table", table.name).
 						Include("dema_operation", "UPDATE").
-						Include("dema_expected", "successful execution")
+						Include("dema_sql", formatErrSQL(sql)).
+						Include("dema_expected", "valid SQL execution")
 				}
 				return nil
 			}
@@ -215,7 +216,8 @@ func (b UpdateBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn,
 		return lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "UPDATE").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "valid SQL execution")
 	}
 	return nil
 }
@@ -223,7 +225,6 @@ func (b UpdateBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn,
 func (db *DB) UpdateRow(args ...any) error {
 	if len(args) == 0 {
 		return lumo.WrapString("no struct row provided to UpdateRow").
-			Include("dema_table", "").
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "model struct instance")
 	}
@@ -299,7 +300,6 @@ func (db *DB) UpdateRow(args ...any) error {
 
 	if !foundRow {
 		return lumo.WrapString("no struct row provided to UpdateRow").
-			Include("dema_table", "").
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "model struct instance")
 	}
@@ -371,6 +371,7 @@ func executeUpdateRowSingle(ctx context.Context, conn *pooledConn, table *tableI
 			putExecScratch(scratch)
 			return lumo.WrapError(err).
 				Include("dema_table", table.name).
+				Include("dema_column", col.name).
 				Include("dema_operation", "UPDATE").
 				Include("dema_expected", "field value extraction")
 		}
@@ -384,6 +385,7 @@ func executeUpdateRowSingle(ctx context.Context, conn *pooledConn, table *tableI
 		return lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "UPDATE").
+			Include("dema_sql", formatErrSQL(sql)).
 			Include("dema_expected", "row update")
 	}
 	return nil
@@ -397,7 +399,6 @@ func Update(args ...any) error {
 		}
 	}
 	return lumo.WrapString("no *DB provided to Update").
-		Include("dema_table", "").
 		Include("dema_operation", "UPDATE").
 		Include("dema_expected", "*DB instance")
 }

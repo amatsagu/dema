@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1220,5 +1222,91 @@ func TestSqlite3TypeScanningTxInsertExtraSetAndLumo(t *testing.T) {
 	le.Include("test_check", "ok")
 	if !strings.Contains(le.Error(), "not registered") {
 		t.Fatalf("unexpected error string: %s", le.Error())
+	}
+}
+
+func TestImprovedErrorContext(t *testing.T) {
+	ctx := context.Background()
+
+	ansiRe := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	captureLog := func(err error) string {
+		var buf strings.Builder
+		lumo.ChangeOutput(&buf)
+		lumo.Error("op failed", err)
+		lumo.Close()
+		lumo.ChangeOutput(os.Stdout)
+		return ansiRe.ReplaceAllString(buf.String(), "")
+	}
+
+	// 1. Missing parent directory includes dema_path, dema_dsn, dema_pool_size, dema_hint and no empty dema_table
+	badPath := filepath.Join(t.TempDir(), "missing_dir", "app.db")
+	_, err := Open(badPath, 4)
+	if err == nil {
+		t.Fatal("expected Open error for missing directory")
+	}
+	logged := captureLog(err)
+	if strings.Contains(logged, "dema_table:") {
+		t.Fatalf("did not expect empty dema_table in OPEN error log:\n%s", logged)
+	}
+	for _, want := range []string{"dema_operation: OPEN", "dema_path: " + badPath, "dema_dsn: ", "dema_pool_size: 4", "dema_hint: parent directory", "does not exist", "dema_expected: existing parent directory"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected %q in OPEN error log:\n%s", want, logged)
+		}
+	}
+
+	// 2. Directory passed instead of file includes directory hint
+	dirPath := t.TempDir()
+	_, err = Open(dirPath)
+	if err == nil {
+		t.Fatal("expected Open error when opening a directory")
+	}
+	dirLog := captureLog(err)
+	if !strings.Contains(dirLog, "is a directory") {
+		t.Fatalf("expected directory hint in OPEN error log:\n%s", dirLog)
+	}
+
+	// 3. Path with '?' without file: prefix includes URI hint
+	uriErrPath := filepath.Join(t.TempDir(), "bad?name.db")
+	_, err = Open(uriErrPath)
+	if err != nil {
+		uriLog := captureLog(err)
+		if !strings.Contains(uriLog, "dema_path: " + uriErrPath) {
+			t.Fatalf("expected dema_path in error log:\n%s", uriLog)
+		}
+	}
+
+	// 4. RawExecute and Select/scan errors include dema_sql and column context without blank dema_table
+	db, err := Open(":memory:", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	err = db.RawExecute(ctx, "SELECT * FROM nonexistent_tbl;", false)
+	if err == nil {
+		t.Fatal("expected RawExecute error")
+	}
+	rawLog := captureLog(err)
+	if strings.Contains(rawLog, "dema_table:") || !strings.Contains(rawLog, "dema_sql: SELECT * FROM nonexistent_tbl;") {
+		t.Fatalf("expected dema_sql without dema_table in RawExecute error log:\n%s", rawLog)
+	}
+
+	_ = db.RawExecute(ctx, "CREATE TABLE dec_err_tbl (id INTEGER PRIMARY KEY, val TEXT);", false)
+	_ = db.RawExecute(ctx, "INSERT INTO dec_err_tbl (id, val) VALUES (1, 'bad');", false)
+	type decErrRow struct {
+		ID  int     `db:"id,pk"`
+		Val FailDec `db:"val"`
+	}
+	db.Table[decErrRow]("dec_err_tbl", nil, nil, nil)
+	_, err = db.Select[decErrRow]().Run(ctx, false)
+	if err == nil {
+		t.Fatal("expected FieldDecoder error")
+	}
+	if !strings.Contains(err.Error(), `column "val"`) {
+		t.Fatalf("expected column name in decode error, got: %v", err)
+	}
+	selLog := captureLog(err)
+	if !strings.Contains(selLog, "dema_sql: SELECT") || !strings.Contains(selLog, "dema_table: dec_err_tbl") {
+		t.Fatalf("expected dema_sql and dema_table in Select decode error log:\n%s", selLog)
 	}
 }

@@ -2,6 +2,7 @@ package dema
 
 import (
 	"database/sql/driver"
+	"fmt"
 	"reflect"
 	"strconv"
 	"time"
@@ -150,13 +151,16 @@ func scanColVal(v driver.Value, col *colInfo, base unsafe.Pointer) error {
 			elem := reflect.New(col.typ.Elem())
 			dec := elem.Interface().(FieldDecoder)
 			if err := dec.DecodeDema(v); err != nil {
-				return err
+				return fmt.Errorf("column %q: %w", col.name, err)
 			}
 			*(*unsafe.Pointer)(fieldPtr) = elem.UnsafePointer()
 			return nil
 		}
 		dec := reflect.NewAt(col.typ, fieldPtr).Interface().(FieldDecoder)
-		return dec.DecodeDema(v)
+		if err := dec.DecodeDema(v); err != nil {
+			return fmt.Errorf("column %q: %w", col.name, err)
+		}
+		return nil
 	}
 
 	if col.isPtr {

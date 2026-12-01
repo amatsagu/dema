@@ -232,7 +232,8 @@ func executeCountSQL(ctx context.Context, conn *pooledConn, table *tableInfo, qu
 		return 0, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "COUNT").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "valid SQL query execution")
 	}
 
 	dest := scratch.ensureDest(1)
@@ -245,14 +246,16 @@ func executeCountSQL(ctx context.Context, conn *pooledConn, table *tableInfo, qu
 		return 0, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "COUNT").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "clean row iteration")
 	}
 
 	if err := rows.Close(); err != nil {
 		return 0, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "COUNT").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "clean result closing")
 	}
 	return count, nil
 }

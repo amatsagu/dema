@@ -25,7 +25,6 @@ func (db *DB) Transaction(ctx context.Context) (*Tx, error) {
 	conn, err := db.pool.Take(ctx)
 	if err != nil {
 		return nil, lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "TRANSACTION").
 			Include("dema_expected", "connection from pool")
 	}
@@ -33,8 +32,8 @@ func (db *DB) Transaction(ctx context.Context) (*Tx, error) {
 	if err := conn.execSingle(ctx, "BEGIN;", false, nil); err != nil {
 		db.pool.Put(conn)
 		return nil, lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "BEGIN").
+			Include("dema_sql", "BEGIN;").
 			Include("dema_expected", "successful transaction start")
 	}
 
@@ -51,7 +50,6 @@ func (tx *Tx) Commit() error {
 
 	if tx.done {
 		return lumo.WrapString("transaction is already closed").
-			Include("dema_table", "").
 			Include("dema_operation", "COMMIT").
 			Include("dema_expected", "open transaction")
 	}
@@ -60,8 +58,8 @@ func (tx *Tx) Commit() error {
 
 	if _, err := tx.conn.raw.ExecContext(context.Background(), "COMMIT;", nil); err != nil {
 		return lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "COMMIT").
+			Include("dema_sql", "COMMIT;").
 			Include("dema_expected", "successful transaction commit")
 	}
 	return nil
@@ -80,8 +78,8 @@ func (tx *Tx) Rollback() error {
 	if !tx.conn.raw.AutoCommit() {
 		if _, err := tx.conn.raw.ExecContext(context.Background(), "ROLLBACK;", nil); err != nil {
 			return lumo.WrapError(err).
-				Include("dema_table", "").
 				Include("dema_operation", "ROLLBACK").
+				Include("dema_sql", "ROLLBACK;").
 				Include("dema_expected", "successful transaction rollback")
 		}
 	}
@@ -91,13 +89,11 @@ func (tx *Tx) Rollback() error {
 func (tx *Tx) checkActive() error {
 	if tx.done {
 		return lumo.WrapString("transaction is already closed").
-			Include("dema_table", "").
 			Include("dema_operation", "EXEC").
 			Include("dema_expected", "open transaction")
 	}
 	if err := tx.ctx.Err(); err != nil {
 		return lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "EXEC").
 			Include("dema_expected", "active context")
 	}
@@ -439,7 +435,6 @@ func (tx *Tx) UpdateRow(args ...any) error {
 	}
 	if len(args) == 0 {
 		return lumo.WrapString("no struct row provided for update").
-			Include("dema_table", "").
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "model struct")
 	}
@@ -483,7 +478,6 @@ func (tx *Tx) UpdateRow(args ...any) error {
 	_, rowVals, err := parseContextAndRows(args)
 	if err != nil || len(rowVals) == 0 {
 		return lumo.WrapString("no struct row provided for update").
-			Include("dema_table", "").
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "model struct")
 	}

@@ -191,7 +191,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "SELECT").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "valid SQL query execution")
 	}
 
 	dest := scratch.ensureDest(len(table.allCols))
@@ -203,7 +204,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 				return nil, lumo.WrapError(closeErr).
 					Include("dema_table", table.name).
 					Include("dema_operation", "SELECT").
-					Include("dema_expected", "successful execution")
+					Include("dema_sql", formatErrSQL(querySQL)).
+					Include("dema_expected", "clean result closing")
 			}
 			return nil, nil
 		}
@@ -212,7 +214,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 			return nil, lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", "SELECT").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(querySQL)).
+				Include("dema_expected", "clean row iteration")
 		}
 
 		results := make([]T, 1)
@@ -222,13 +225,15 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 			return nil, lumo.WrapError(scanErr).
 				Include("dema_table", table.name).
 				Include("dema_operation", "SELECT").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(querySQL)).
+				Include("dema_expected", "row scan into struct fields")
 		}
 		if closeErr != nil {
 			return nil, lumo.WrapError(closeErr).
 				Include("dema_table", table.name).
 				Include("dema_operation", "SELECT").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(querySQL)).
+				Include("dema_expected", "clean result closing")
 		}
 		return results, nil
 	}
@@ -239,7 +244,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 			return nil, lumo.WrapError(closeErr).
 				Include("dema_table", table.name).
 				Include("dema_operation", "SELECT").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(querySQL)).
+				Include("dema_expected", "clean result closing")
 		}
 		return nil, nil
 	}
@@ -248,7 +254,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "SELECT").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "clean row iteration")
 	}
 
 	capHint := 16
@@ -269,7 +276,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 				return nil, lumo.WrapError(err).
 					Include("dema_table", table.name).
 					Include("dema_operation", "SELECT").
-					Include("dema_expected", "successful execution")
+					Include("dema_sql", formatErrSQL(querySQL)).
+					Include("dema_expected", "row scan into struct fields")
 			}
 			results = append(results, elem.Interface().(T))
 		} else {
@@ -289,7 +297,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 				return nil, lumo.WrapError(err).
 					Include("dema_table", table.name).
 					Include("dema_operation", "SELECT").
-					Include("dema_expected", "successful execution")
+					Include("dema_sql", formatErrSQL(querySQL)).
+					Include("dema_expected", "row scan into struct fields")
 			}
 		}
 
@@ -302,7 +311,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 			return nil, lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", "SELECT").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(querySQL)).
+				Include("dema_expected", "clean row iteration")
 		}
 	}
 
@@ -310,7 +320,8 @@ func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *table
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "SELECT").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "clean result closing")
 	}
 	return results, nil
 }

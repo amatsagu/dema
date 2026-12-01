@@ -20,8 +20,8 @@ func (db *DB) RawQuery[T any](ctx context.Context, sql string, cache bool, args 
 		conn, err := db.pool.Take(ctx)
 		if err != nil {
 			return nil, lumo.WrapError(err).
-				Include("dema_table", "").
 				Include("dema_operation", "RAW_QUERY").
+				Include("dema_sql", formatErrSQL(sql)).
 				Include("dema_expected", "connection from pool")
 		}
 		res, err := executeRawQueryScalar[T](ctx, conn, sql, cache, args...)
@@ -39,6 +39,7 @@ func (db *DB) RawQuery[T any](ctx context.Context, sql string, cache bool, args 
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "RAW_QUERY").
+			Include("dema_sql", formatErrSQL(sql)).
 			Include("dema_expected", "connection from pool")
 	}
 	res, err := executeRawQuery[T](ctx, conn, table, sql, cache, args...)
@@ -56,9 +57,9 @@ func executeRawQueryScalar[T any](ctx context.Context, conn *pooledConn, sql str
 	if err != nil {
 		putExecScratch(scratch)
 		return nil, lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "RAW_QUERY").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(sql)).
+			Include("dema_expected", "valid SQL query execution")
 	}
 
 	cols := rows.Columns()
@@ -67,9 +68,9 @@ func executeRawQueryScalar[T any](ctx context.Context, conn *pooledConn, sql str
 		putExecScratch(scratch)
 		if closeErr != nil {
 			return nil, lumo.WrapError(closeErr).
-				Include("dema_table", "").
 				Include("dema_operation", "RAW_QUERY").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "clean result closing")
 		}
 		return nil, nil
 	}
@@ -81,9 +82,9 @@ func executeRawQueryScalar[T any](ctx context.Context, conn *pooledConn, sql str
 		putExecScratch(scratch)
 		if closeErr != nil {
 			return nil, lumo.WrapError(closeErr).
-				Include("dema_table", "").
 				Include("dema_operation", "RAW_QUERY").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "clean result closing")
 		}
 		return nil, nil
 	}
@@ -91,9 +92,9 @@ func executeRawQueryScalar[T any](ctx context.Context, conn *pooledConn, sql str
 		_ = rows.Close()
 		putExecScratch(scratch)
 		return nil, lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "RAW_QUERY").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(sql)).
+			Include("dema_expected", "clean row iteration")
 	}
 
 	results := make([]T, 0, 16)
@@ -103,9 +104,9 @@ func executeRawQueryScalar[T any](ctx context.Context, conn *pooledConn, sql str
 			_ = rows.Close()
 			putExecScratch(scratch)
 			return nil, lumo.WrapError(scanErr).
-				Include("dema_table", "").
 				Include("dema_operation", "RAW_QUERY").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "scalar value scan")
 		}
 		results = append(results, val)
 
@@ -117,9 +118,9 @@ func executeRawQueryScalar[T any](ctx context.Context, conn *pooledConn, sql str
 			_ = rows.Close()
 			putExecScratch(scratch)
 			return nil, lumo.WrapError(err).
-				Include("dema_table", "").
 				Include("dema_operation", "RAW_QUERY").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "clean row iteration")
 		}
 	}
 
@@ -127,9 +128,9 @@ func executeRawQueryScalar[T any](ctx context.Context, conn *pooledConn, sql str
 	putExecScratch(scratch)
 	if closeErr != nil {
 		return nil, lumo.WrapError(closeErr).
-			Include("dema_table", "").
 			Include("dema_operation", "RAW_QUERY").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(sql)).
+			Include("dema_expected", "clean result closing")
 	}
 	return results, nil
 }
@@ -146,7 +147,8 @@ func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableI
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "RAW_QUERY").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(sql)).
+			Include("dema_expected", "valid SQL query execution")
 	}
 
 	cols := rows.Columns()
@@ -157,7 +159,8 @@ func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableI
 			return nil, lumo.WrapError(closeErr).
 				Include("dema_table", table.name).
 				Include("dema_operation", "RAW_QUERY").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "clean result closing")
 		}
 		return nil, nil
 	}
@@ -173,7 +176,8 @@ func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableI
 			return nil, lumo.WrapError(closeErr).
 				Include("dema_table", table.name).
 				Include("dema_operation", "RAW_QUERY").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "clean result closing")
 		}
 		return nil, nil
 	}
@@ -183,7 +187,8 @@ func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableI
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "RAW_QUERY").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(sql)).
+			Include("dema_expected", "clean row iteration")
 	}
 
 	_, isPtrModel := getModelType[T]()
@@ -198,7 +203,8 @@ func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableI
 				return nil, lumo.WrapError(err).
 					Include("dema_table", table.name).
 					Include("dema_operation", "RAW_QUERY").
-					Include("dema_expected", "successful execution")
+					Include("dema_sql", formatErrSQL(sql)).
+					Include("dema_expected", "row scan into struct fields")
 			}
 			results = append(results, elem.Interface().(T))
 		} else {
@@ -219,7 +225,8 @@ func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableI
 				return nil, lumo.WrapError(err).
 					Include("dema_table", table.name).
 					Include("dema_operation", "RAW_QUERY").
-					Include("dema_expected", "successful execution")
+					Include("dema_sql", formatErrSQL(sql)).
+					Include("dema_expected", "row scan into struct fields")
 			}
 		}
 
@@ -233,7 +240,8 @@ func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableI
 			return nil, lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", "RAW_QUERY").
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "clean row iteration")
 		}
 	}
 
@@ -243,7 +251,8 @@ func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableI
 		return nil, lumo.WrapError(closeErr).
 			Include("dema_table", table.name).
 			Include("dema_operation", "RAW_QUERY").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(sql)).
+			Include("dema_expected", "clean result closing")
 	}
 	return results, nil
 }
@@ -257,8 +266,8 @@ func (db *DB) RawExecute(ctx context.Context, sql string, cache bool, args ...an
 	conn, err := db.pool.Take(ctx)
 	if err != nil {
 		return lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "RAW_EXECUTE").
+			Include("dema_sql", formatErrSQL(sql)).
 			Include("dema_expected", "connection from pool")
 	}
 
@@ -278,9 +287,9 @@ func executeRawExecute(ctx context.Context, conn *pooledConn, sql string, cache 
 
 	if err != nil {
 		return lumo.WrapError(err).
-			Include("dema_table", "").
 			Include("dema_operation", "RAW_EXECUTE").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(sql)).
+			Include("dema_expected", "valid SQL execution")
 	}
 	return nil
 }

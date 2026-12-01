@@ -117,7 +117,7 @@ func resolveReturningCols(table *tableInfo, numFields uint8, col0 string, cols [
 	return parseReturningColNames(table, cols)
 }
 
-func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap []*colInfo, isPtrModel bool, scratch *execScratch, op string) ([]T, error) {
+func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap []*colInfo, isPtrModel bool, scratch *execScratch, op, querySQL string) ([]T, error) {
 	numCols := len(table.allCols)
 	if len(colMap) > 0 {
 		numCols = len(colMap)
@@ -130,7 +130,8 @@ func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap
 			return nil, lumo.WrapError(closeErr).
 				Include("dema_table", table.name).
 				Include("dema_operation", op).
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(querySQL)).
+				Include("dema_expected", "clean result closing")
 		}
 		return nil, nil
 	}
@@ -139,7 +140,8 @@ func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", op).
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "clean row iteration")
 	}
 
 	results := make([]T, 0, 1)
@@ -158,7 +160,8 @@ func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap
 				return nil, lumo.WrapError(scanErr).
 					Include("dema_table", table.name).
 					Include("dema_operation", op).
-					Include("dema_expected", "successful execution")
+					Include("dema_sql", formatErrSQL(querySQL)).
+					Include("dema_expected", "row scan into struct fields")
 			}
 			results = append(results, elem.Interface().(T))
 		} else {
@@ -185,7 +188,8 @@ func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap
 				return nil, lumo.WrapError(scanErr).
 					Include("dema_table", table.name).
 					Include("dema_operation", op).
-					Include("dema_expected", "successful execution")
+					Include("dema_sql", formatErrSQL(querySQL)).
+					Include("dema_expected", "row scan into struct fields")
 			}
 		}
 
@@ -198,7 +202,8 @@ func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap
 			return nil, lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", op).
-				Include("dema_expected", "successful execution")
+				Include("dema_sql", formatErrSQL(querySQL)).
+				Include("dema_expected", "clean row iteration")
 		}
 	}
 
@@ -206,7 +211,8 @@ func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", op).
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "clean result closing")
 	}
 	return results, nil
 }
@@ -315,6 +321,7 @@ func (b UpdateReturningBuilder[T]) buildSQL(table *tableInfo, args []driver.Name
 				putQueryBuffer(qb)
 				return "", nil, args, lumo.WrapError(err).
 					Include("dema_table", table.name).
+					Include("dema_column", col.name).
 					Include("dema_operation", "UPDATE").
 					Include("dema_expected", "field value extraction")
 			}
@@ -430,10 +437,11 @@ func (b UpdateReturningBuilder[T]) executeWithConn(ctx context.Context, conn *po
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "UPDATE").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "valid SQL execution")
 	}
 
-	results, err := scanReturningRows[T](rows, table, colMap, isPtrModel, scratch, "UPDATE")
+	results, err := scanReturningRows[T](rows, table, colMap, isPtrModel, scratch, "UPDATE", querySQL)
 	putExecScratch(scratch)
 	return results, err
 }
@@ -601,10 +609,11 @@ func (b DeleteReturningBuilder[T]) executeWithConn(ctx context.Context, conn *po
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "DELETE").
-			Include("dema_expected", "successful execution")
+			Include("dema_sql", formatErrSQL(querySQL)).
+			Include("dema_expected", "valid SQL execution")
 	}
 
-	results, err := scanReturningRows[T](rows, table, colMap, isPtrModel, scratch, "DELETE")
+	results, err := scanReturningRows[T](rows, table, colMap, isPtrModel, scratch, "DELETE", querySQL)
 	putExecScratch(scratch)
 	return results, err
 }
@@ -850,6 +859,7 @@ func (b InsertReturningBuilder[T]) buildSingleRowSQL(table *tableInfo, isPtrMode
 				putQueryBuffer(qb)
 				return "", nil, args, lumo.WrapError(err).
 					Include("dema_table", table.name).
+					Include("dema_column", col.name).
 					Include("dema_operation", "INSERT").
 					Include("dema_expected", "field value extraction")
 			}
@@ -1024,6 +1034,7 @@ func executeInsertReturningRow[T any](
 			if err != nil {
 				return nil, lumo.WrapError(err).
 					Include("dema_table", table.name).
+					Include("dema_column", col.name).
 					Include("dema_operation", "INSERT").
 					Include("dema_expected", "field value extraction")
 			}
@@ -1044,6 +1055,7 @@ func executeInsertReturningRow[T any](
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "INSERT").
+			Include("dema_sql", formatErrSQL(sql)).
 			Include("dema_expected", "row insertion")
 	}
 
@@ -1057,7 +1069,8 @@ func executeInsertReturningRow[T any](
 			return nil, lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", "INSERT").
-				Include("dema_expected", "row insertion")
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "clean row iteration")
 		}
 
 		if isPtrModel {
@@ -1074,7 +1087,8 @@ func executeInsertReturningRow[T any](
 				return nil, lumo.WrapError(scanErr).
 					Include("dema_table", table.name).
 					Include("dema_operation", "INSERT").
-					Include("dema_expected", "row insertion")
+					Include("dema_sql", formatErrSQL(sql)).
+					Include("dema_expected", "row scan into struct fields")
 			}
 			results = append(results, elem.Interface().(T))
 		} else {
@@ -1101,7 +1115,8 @@ func executeInsertReturningRow[T any](
 				return nil, lumo.WrapError(scanErr).
 					Include("dema_table", table.name).
 					Include("dema_operation", "INSERT").
-					Include("dema_expected", "row insertion")
+					Include("dema_sql", formatErrSQL(sql)).
+					Include("dema_expected", "row scan into struct fields")
 			}
 		}
 	}
@@ -1110,7 +1125,8 @@ func executeInsertReturningRow[T any](
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "INSERT").
-			Include("dema_expected", "row insertion")
+			Include("dema_sql", formatErrSQL(sql)).
+			Include("dema_expected", "clean result closing")
 	}
 	return results, nil
 }

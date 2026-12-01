@@ -203,6 +203,7 @@ func executeInsertSingleWithScratch(ctx context.Context, conn *pooledConn, table
 		if err != nil {
 			return lumo.WrapError(err).
 				Include("dema_table", table.name).
+				Include("dema_column", col.name).
 				Include("dema_operation", "INSERT").
 				Include("dema_expected", "field value extraction")
 		}
@@ -213,6 +214,7 @@ func executeInsertSingleWithScratch(ctx context.Context, conn *pooledConn, table
 		return lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "INSERT").
+			Include("dema_sql", formatErrSQL(sql)).
 			Include("dema_expected", "row insertion")
 	}
 	return nil
@@ -370,6 +372,7 @@ func executeUpsertSingleWithScratch(ctx context.Context, conn *pooledConn, table
 		if err != nil {
 			return lumo.WrapError(err).
 				Include("dema_table", table.name).
+				Include("dema_column", col.name).
 				Include("dema_operation", "UPSERT").
 				Include("dema_expected", "field value extraction")
 		}
@@ -380,6 +383,7 @@ func executeUpsertSingleWithScratch(ctx context.Context, conn *pooledConn, table
 		return lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "UPSERT").
+			Include("dema_sql", formatErrSQL(sql)).
 			Include("dema_expected", "row upsert")
 	}
 	return nil

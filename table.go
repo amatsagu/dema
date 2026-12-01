@@ -344,7 +344,7 @@ var (
 func getAdHocTableInfo(typ reflect.Type) (*tableInfo, error) {
 	if typ == nil {
 		return nil, lumo.WrapString("nil model type").
-			Include("dema_table", "").
+			Include("dema_type", "<nil>").
 			Include("dema_operation", "LOOKUP").
 			Include("dema_expected", "valid struct type")
 	}
