@@ -10,8 +10,7 @@ import (
 	"time"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/mattn/go-sqlite3"
 )
 
 type CustomID uint64
@@ -156,7 +155,7 @@ func setupTestDB(t *testing.T) *DB {
 		if q == "" || strings.HasPrefix(q, "--") {
 			continue
 		}
-		if err := sqlitex.ExecuteTransient(conn, q+";", nil); err != nil {
+		if _, err := conn.raw.Exec(q+";", nil); err != nil {
 			t.Fatalf("failed executing seed query %q: %v", q, err)
 		}
 	}
@@ -180,9 +179,9 @@ func TestOpenAndClose(t *testing.T) {
 		t.Fatalf("second close should be nil: %v", err)
 	}
 
-	db2, err := Open(":memory:", 0, sqlite.OpenReadWrite|sqlite.OpenCreate)
+	db2, err := Open(":memory:", 0, "_mutex=full")
 	if err != nil {
-		t.Fatalf("open with flags error: %v", err)
+		t.Fatalf("open with options error: %v", err)
 	}
 	_ = db2.Close()
 }
@@ -1606,11 +1605,12 @@ func TestRawQueryPrimitives(t *testing.T) {
 func TestOnConnectionHook(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Direct func(*sqlite.Conn) error
+	// 1. Direct func(*sqlite3.SQLiteConn) error
 	var called1 int
-	hook1 := func(conn *sqlite.Conn) error {
+	hook1 := func(conn *sqlite3.SQLiteConn) error {
 		called1++
-		return sqlitex.ExecuteTransient(conn, "PRAGMA application_id = 12345;", nil)
+		_, err := conn.Exec("PRAGMA application_id = 12345;", nil)
+		return err
 	}
 
 	db1, err := Open(":memory:", 1, hook1)
@@ -1629,9 +1629,10 @@ func TestOnConnectionHook(t *testing.T) {
 
 	// 2. dema.OnConnection wrapper
 	var called2 int
-	hook2 := OnConnection(func(conn *sqlite.Conn) error {
+	hook2 := OnConnection(func(conn *sqlite3.SQLiteConn) error {
 		called2++
-		return sqlitex.ExecuteTransient(conn, "PRAGMA user_version = 42;", nil)
+		_, err := conn.Exec("PRAGMA user_version = 42;", nil)
+		return err
 	})
 
 	db2, err := Open(":memory:", 1, hook2)
@@ -1651,11 +1652,11 @@ func TestOnConnectionHook(t *testing.T) {
 	// 3. Chained hooks
 	var chainA, chainB bool
 	db3, err := Open(":memory:", 1,
-		func(conn *sqlite.Conn) error {
+		func(conn *sqlite3.SQLiteConn) error {
 			chainA = true
 			return nil
 		},
-		OnConnection(func(conn *sqlite.Conn) error {
+		OnConnection(func(conn *sqlite3.SQLiteConn) error {
 			chainB = true
 			return nil
 		}),
@@ -1838,7 +1839,7 @@ func TestReturning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = sqlitex.ExecuteTransient(conn, `CREATE TABLE users (
+	_, _ = conn.raw.Exec(`CREATE TABLE users (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		surname TEXT,
 		age INTEGER,

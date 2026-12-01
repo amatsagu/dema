@@ -2,14 +2,15 @@ package dema
 
 import (
 	"context"
+	"database/sql/driver"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"unsafe"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/mattn/go-sqlite3"
 )
 
 func extractReturningColName(f any) string {
@@ -24,23 +25,37 @@ func extractReturningColName(f any) string {
 	case fmt.Stringer:
 		return v.String()
 	default:
-		rv := reflect.ValueOf(f)
-		if rv.Kind() == reflect.Struct {
-			if fName := rv.FieldByName("Name"); fName.IsValid() && fName.Kind() == reflect.String {
-				return fName.String()
-			}
-		}
-		return ""
+		return extractReturningColNameReflect(f)
 	}
 }
 
-func parseReturningCols(table *tableInfo, fields []any) ([]*colInfo, string, error) {
-	if len(fields) == 0 || (len(fields) == 1 && fields[0] == nil) {
+//go:noinline
+func extractReturningColNameReflect(f any) string {
+	rv := reflect.ValueOf(f)
+	if rv.Kind() == reflect.Struct {
+		if fName := rv.FieldByName("Name"); fName.IsValid() && fName.Kind() == reflect.String {
+			return fName.String()
+		}
+	}
+	return ""
+}
+
+//go:noinline
+func collectReturningCols(fields []any) []string {
+	cols := make([]string, len(fields))
+	for i, f := range fields {
+		cols[i] = extractReturningColName(f)
+	}
+	return cols
+}
+
+func parseReturningColNames(table *tableInfo, cols []string) ([]*colInfo, string, error) {
+	if len(cols) == 0 {
 		return nil, table.returningAllColsSQL, nil
 	}
 
-	if len(fields) == 1 {
-		name := extractReturningColName(fields[0])
+	if len(cols) == 1 {
+		name := cols[0]
 		if name == "" || name == "*" {
 			return nil, table.returningAllColsSQL, nil
 		}
@@ -54,13 +69,9 @@ func parseReturningCols(table *tableInfo, fields []any) ([]*colInfo, string, err
 		return col.singleColMap, col.quotedName, nil
 	}
 
-	colMap := make([]*colInfo, 0, len(fields))
+	colMap := make([]*colInfo, 0, len(cols))
 	var sb strings.Builder
-	for _, f := range fields {
-		if f == nil {
-			continue
-		}
-		name := extractReturningColName(f)
+	for _, name := range cols {
 		if name == "" || name == "*" {
 			continue
 		}
@@ -86,32 +97,125 @@ func parseReturningCols(table *tableInfo, fields []any) ([]*colInfo, string, err
 	return colMap, sb.String(), nil
 }
 
-func resolveReturningCols(table *tableInfo, numFields uint8, field0 any, fields []any) ([]*colInfo, string, error) {
-	if numFields == 0 || (numFields == 1 && field0 == nil) {
+func resolveReturningCols(table *tableInfo, numFields uint8, col0 string, cols []string) ([]*colInfo, string, error) {
+	if numFields == 0 {
 		return nil, table.returningAllColsSQL, nil
 	}
 	if numFields == 1 {
-		name := extractReturningColName(field0)
-		if name == "" || name == "*" {
+		if col0 == "" || col0 == "*" {
 			return nil, table.returningAllColsSQL, nil
 		}
-		col := table.colByName[name]
+		col := table.colByName[col0]
 		if col == nil {
-			return nil, "", lumo.WrapString("unknown column in RETURNING: %s", name).
+			return nil, "", lumo.WrapString("unknown column in RETURNING: %s", col0).
 				Include("dema_table", table.name).
 				Include("dema_operation", "RETURNING").
 				Include("dema_expected", "valid table column")
 		}
 		return col.singleColMap, col.quotedName, nil
 	}
-	return parseReturningCols(table, fields)
+	return parseReturningColNames(table, cols)
+}
+
+func scanReturningRows[T any](rows *sqlite3.SQLiteRows, table *tableInfo, colMap []*colInfo, isPtrModel bool, scratch *execScratch, op string) ([]T, error) {
+	numCols := len(table.allCols)
+	if len(colMap) > 0 {
+		numCols = len(colMap)
+	}
+	dest := scratch.ensureDest(numCols)
+
+	err := rows.Next(dest)
+	if err == io.EOF {
+		if closeErr := rows.Close(); closeErr != nil {
+			return nil, lumo.WrapError(closeErr).
+				Include("dema_table", table.name).
+				Include("dema_operation", op).
+				Include("dema_expected", "successful execution")
+		}
+		return nil, nil
+	}
+	if err != nil {
+		_ = rows.Close()
+		return nil, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", op).
+			Include("dema_expected", "successful execution")
+	}
+
+	results := make([]T, 0, 1)
+	for {
+		if isPtrModel {
+			elem := reflect.New(table.typ)
+			p := elem.UnsafePointer()
+			var scanErr error
+			if len(colMap) == 0 {
+				scanErr = table.scanRowDirectVals(dest, p)
+			} else {
+				scanErr = table.scanRowMappedVals(dest, colMap, p)
+			}
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, lumo.WrapError(scanErr).
+					Include("dema_table", table.name).
+					Include("dema_operation", op).
+					Include("dema_expected", "successful execution")
+			}
+			results = append(results, elem.Interface().(T))
+		} else {
+			idx := len(results)
+			if idx == cap(results) {
+				newCap := cap(results) * 2
+				if newCap == 0 {
+					newCap = 1
+				}
+				newRes := make([]T, len(results), newCap)
+				copy(newRes, results)
+				results = newRes
+			}
+			results = results[:idx+1]
+			rowPtr := unsafe.Pointer(&results[idx])
+			var scanErr error
+			if len(colMap) == 0 {
+				scanErr = table.scanRowDirectVals(dest, rowPtr)
+			} else {
+				scanErr = table.scanRowMappedVals(dest, colMap, rowPtr)
+			}
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, lumo.WrapError(scanErr).
+					Include("dema_table", table.name).
+					Include("dema_operation", op).
+					Include("dema_expected", "successful execution")
+			}
+		}
+
+		err = rows.Next(dest)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			_ = rows.Close()
+			return nil, lumo.WrapError(err).
+				Include("dema_table", table.name).
+				Include("dema_operation", op).
+				Include("dema_expected", "successful execution")
+		}
+	}
+
+	if err := rows.Close(); err != nil {
+		return nil, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", op).
+			Include("dema_expected", "successful execution")
+	}
+	return results, nil
 }
 
 type UpdateReturningBuilder[T any] struct {
 	builder   UpdateBuilder[T]
-	field0    any
+	col0      string
+	cols      []string
 	numFields uint8
-	fields    []any
 }
 
 func (b UpdateReturningBuilder[T]) Set[V any](field Field[T, V], val V) UpdateReturningBuilder[T] {
@@ -126,18 +230,26 @@ func (b UpdateReturningBuilder[T]) Where(cond Condition) UpdateReturningBuilder[
 
 func (b UpdateReturningBuilder[T]) Returning(fields ...any) UpdateReturningBuilder[T] {
 	if len(fields) == 0 {
-		b.field0 = nil
-		b.fields = nil
+		b.col0 = ""
+		b.cols = nil
 		b.numFields = 0
 		return b
 	}
 	if len(fields) == 1 {
-		b.field0 = fields[0]
-		b.fields = nil
+		col0 := extractReturningColName(fields[0])
+		if col0 == "" || col0 == "*" {
+			b.col0 = ""
+			b.cols = nil
+			b.numFields = 0
+			return b
+		}
+		b.col0 = col0
+		b.cols = nil
 		b.numFields = 1
 		return b
 	}
-	b.fields = fields
+	b.col0 = ""
+	b.cols = collectReturningCols(fields)
 	b.numFields = 2
 	return b
 }
@@ -152,31 +264,31 @@ func (b UpdateReturningBuilder[T]) SQL() (string, error) {
 			return "", err
 		}
 	}
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
-	sql, _, err := b.buildSQL(table, opts)
-	putExecOptions(opts)
+	scratch := getExecScratch()
+	sql, _, args, err := b.buildSQL(table, scratch.args)
+	scratch.args = args
+	putExecScratch(scratch)
 	return sql, err
 }
 
-func (b UpdateReturningBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.ExecOptions) (string, []*colInfo, error) {
+func (b UpdateReturningBuilder[T]) buildSQL(table *tableInfo, args []driver.NamedValue) (string, []*colInfo, []driver.NamedValue, error) {
 	if b.builder.numSets == 0 && !b.builder.hasRow {
-		return "", nil, lumo.WrapString("no fields specified for update").
+		return "", nil, args, lumo.WrapString("no fields specified for update").
 			Include("dema_table", table.name).
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "at least one field to update")
 	}
 
 	if b.builder.cond == nil {
-		return "", nil, lumo.WrapString("update requires a WHERE condition to prevent accidental full-table updates").
+		return "", nil, args, lumo.WrapString("update requires a WHERE condition to prevent accidental full-table updates").
 			Include("dema_table", table.name).
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "explicit WHERE condition")
 	}
 
-	colMap, retSQL, err := resolveReturningCols(table, b.numFields, b.field0, b.fields)
+	colMap, retSQL, err := resolveReturningCols(table, b.numFields, b.col0, b.cols)
 	if err != nil {
-		return "", nil, err
+		return "", nil, args, err
 	}
 
 	qb := getQueryBuffer()
@@ -198,46 +310,37 @@ func (b UpdateReturningBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.Exec
 			qb.WriteString(`"`)
 			qb.WriteString(col.name)
 			qb.WriteString(`" = ?`)
-			val, _, err := col.extractValue(p)
+			val, err := col.extractValue(p)
 			if err != nil {
 				putQueryBuffer(qb)
-				return "", nil, lumo.WrapError(err).
+				return "", nil, args, lumo.WrapError(err).
 					Include("dema_table", table.name).
 					Include("dema_operation", "UPDATE").
 					Include("dema_expected", "field value extraction")
 			}
-			opts.Args = append(opts.Args, val)
+			args = appendNamedArg(args, val)
 		}
 	} else {
 		for i := uint8(0); i < b.builder.numSets; i++ {
 			if i > 0 {
 				qb.WriteString(", ")
 			}
-			var col string
-			var val any
-			switch i {
-			case 0:
-				col, val = b.builder.set0.col, b.builder.set0.val
-			case 1:
-				col, val = b.builder.set1.col, b.builder.set1.val
-			case 2:
-				col, val = b.builder.set2.col, b.builder.set2.val
-			case 3:
-				col, val = b.builder.set3.col, b.builder.set3.val
-			default:
-				s := b.builder.extra[i-4]
-				col, val = s.col, s.val
+			var s setClause
+			if i < 4 {
+				s = b.builder.sets[i]
+			} else {
+				s = b.builder.extra[i-4]
 			}
 			qb.WriteString(`"`)
-			qb.WriteString(col)
+			qb.WriteString(s.col)
 			qb.WriteString(`" = ?`)
-			opts.Args = append(opts.Args, encodeValue(val))
+			args = appendNamedArg(args, normalizeDriverArg(s.val))
 		}
 	}
 
 	qb.WriteString(" WHERE ")
 	b.builder.cond.writeSQL(qb)
-	opts.Args = b.builder.cond.appendArgs(opts.Args)
+	args = b.builder.cond.appendArgs(args)
 
 	qb.WriteString(" RETURNING ")
 	qb.WriteString(retSQL)
@@ -245,7 +348,7 @@ func (b UpdateReturningBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.Exec
 
 	querySQL := table.getUpdateSQL(qb)
 	putQueryBuffer(qb)
-	return querySQL, colMap, nil
+	return querySQL, colMap, args, nil
 }
 
 func (b UpdateReturningBuilder[T]) Run(ctx context.Context, cache bool) ([]T, error) {
@@ -279,106 +382,67 @@ func (b UpdateReturningBuilder[T]) Run(ctx context.Context, cache bool) ([]T, er
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "connection from pool")
 	}
-	defer b.builder.db.pool.Put(conn)
 
-	return b.executeWithConn(conn, table, isPtrModel, cache)
+	results, err := b.executeWithConn(ctx, conn, table, isPtrModel, cache)
+	b.builder.db.pool.Put(conn)
+	return results, err
 }
 
-func (b UpdateReturningBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, isPtrModel bool, cache bool) ([]T, error) {
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
+func (b UpdateReturningBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn, table *tableInfo, isPtrModel bool, cache bool) ([]T, error) {
+	scratch := getExecScratch()
 
 	var querySQL string
 	var colMap []*colInfo
 
-	if eq, ok := b.builder.cond.(fastEqualCondition); ok && b.builder.numSets <= 2 && !b.builder.hasRow && (b.numFields == 0 || (b.numFields == 1 && b.field0 == nil)) {
-		querySQL = table.getFastUpdateReturningEqualSQL(b.builder.numSets, b.builder.set0.col, b.builder.set1.col, eq.equalCol())
-		if querySQL != "" {
-			opts.Args = append(opts.Args, encodeValue(b.builder.set0.val))
-			if b.builder.numSets == 2 {
-				opts.Args = append(opts.Args, encodeValue(b.builder.set1.val))
+	if b.builder.numSets <= 2 && !b.builder.hasRow && b.numFields == 0 {
+		if eq, ok := b.builder.cond.(fastEqualCondition); ok {
+			querySQL = table.getFastUpdateReturningEqualSQL(b.builder.numSets, b.builder.sets[0].col, b.builder.sets[1].col, eq.equalCol())
+			if querySQL != "" {
+				if b.builder.numSets == 1 {
+					namedArgs := scratch.resetArgsCap(2)
+					namedArgs[0] = driver.NamedValue{Ordinal: 1, Value: normalizeDriverArg(b.builder.sets[0].val)}
+					namedArgs[1] = driver.NamedValue{Ordinal: 2, Value: eq.equalArg()}
+				} else {
+					namedArgs := scratch.resetArgsCap(3)
+					namedArgs[0] = driver.NamedValue{Ordinal: 1, Value: normalizeDriverArg(b.builder.sets[0].val)}
+					namedArgs[1] = driver.NamedValue{Ordinal: 2, Value: normalizeDriverArg(b.builder.sets[1].val)}
+					namedArgs[2] = driver.NamedValue{Ordinal: 3, Value: eq.equalArg()}
+				}
+				colMap = nil
 			}
-			opts.Args = append(opts.Args, eq.equalArg())
-			colMap = nil
 		}
 	}
 
 	if querySQL == "" {
 		var err error
-		querySQL, colMap, err = b.buildSQL(table, opts)
+		var args []driver.NamedValue
+		querySQL, colMap, args, err = b.buildSQL(table, scratch.args)
+		scratch.args = args
 		if err != nil {
-			putExecOptions(opts)
+			putExecScratch(scratch)
 			return nil, err
 		}
 	}
 
-	results := make([]T, 0, 1)
-	if isPtrModel {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			elem := reflect.New(table.typ)
-			p := elem.UnsafePointer()
-			var err error
-			if len(colMap) == 0 {
-				err = table.scanRowDirectPtr(stmt, p)
-			} else {
-				err = table.scanRowMappedPtr(stmt, colMap, p)
-			}
-			if err != nil {
-				return err
-			}
-			results = append(results, elem.Interface().(T))
-			return nil
-		}
-	} else {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			idx := len(results)
-			if idx == cap(results) {
-				newCap := cap(results) * 2
-				if newCap == 0 {
-					newCap = 1
-				}
-				newRes := make([]T, len(results), newCap)
-				copy(newRes, results)
-				results = newRes
-			}
-			results = results[:idx+1]
-			rowPtr := unsafe.Pointer(&results[idx])
-			var err error
-			if len(colMap) == 0 {
-				err = table.scanRowDirectPtr(stmt, rowPtr)
-			} else {
-				err = table.scanRowMappedPtr(stmt, colMap, rowPtr)
-			}
-			if err != nil {
-				results = results[:idx]
-				return err
-			}
-			return nil
-		}
-	}
-
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, querySQL, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, querySQL, opts)
-	}
-	putExecOptions(opts)
-
+	rows, err := conn.queryRows(ctx, querySQL, cache, scratch.args)
 	if err != nil {
+		putExecScratch(scratch)
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "successful execution")
 	}
-	return results, nil
+
+	results, err := scanReturningRows[T](rows, table, colMap, isPtrModel, scratch, "UPDATE")
+	putExecScratch(scratch)
+	return results, err
 }
 
 type DeleteReturningBuilder[T any] struct {
 	builder   DeleteBuilder[T]
-	field0    any
+	col0      string
+	cols      []string
 	numFields uint8
-	fields    []any
 }
 
 func (b DeleteReturningBuilder[T]) Where(cond Condition) DeleteReturningBuilder[T] {
@@ -388,18 +452,26 @@ func (b DeleteReturningBuilder[T]) Where(cond Condition) DeleteReturningBuilder[
 
 func (b DeleteReturningBuilder[T]) Returning(fields ...any) DeleteReturningBuilder[T] {
 	if len(fields) == 0 {
-		b.field0 = nil
-		b.fields = nil
+		b.col0 = ""
+		b.cols = nil
 		b.numFields = 0
 		return b
 	}
 	if len(fields) == 1 {
-		b.field0 = fields[0]
-		b.fields = nil
+		col0 := extractReturningColName(fields[0])
+		if col0 == "" || col0 == "*" {
+			b.col0 = ""
+			b.cols = nil
+			b.numFields = 0
+			return b
+		}
+		b.col0 = col0
+		b.cols = nil
 		b.numFields = 1
 		return b
 	}
-	b.fields = fields
+	b.col0 = ""
+	b.cols = collectReturningCols(fields)
 	b.numFields = 2
 	return b
 }
@@ -414,24 +486,24 @@ func (b DeleteReturningBuilder[T]) SQL() (string, error) {
 			return "", err
 		}
 	}
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
-	sql, _, err := b.buildSQL(table, opts)
-	putExecOptions(opts)
+	scratch := getExecScratch()
+	sql, _, args, err := b.buildSQL(table, scratch.args)
+	scratch.args = args
+	putExecScratch(scratch)
 	return sql, err
 }
 
-func (b DeleteReturningBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.ExecOptions) (string, []*colInfo, error) {
+func (b DeleteReturningBuilder[T]) buildSQL(table *tableInfo, args []driver.NamedValue) (string, []*colInfo, []driver.NamedValue, error) {
 	if b.builder.cond == nil {
-		return "", nil, lumo.WrapString("WHERE condition required for delete").
+		return "", nil, args, lumo.WrapString("WHERE condition required for delete").
 			Include("dema_table", table.name).
 			Include("dema_operation", "DELETE").
 			Include("dema_expected", "explicit WHERE condition")
 	}
 
-	colMap, retSQL, err := resolveReturningCols(table, b.numFields, b.field0, b.fields)
+	colMap, retSQL, err := resolveReturningCols(table, b.numFields, b.col0, b.cols)
 	if err != nil {
-		return "", nil, err
+		return "", nil, args, err
 	}
 
 	qb := getQueryBuffer()
@@ -439,14 +511,14 @@ func (b DeleteReturningBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.Exec
 	qb.WriteString(table.name)
 	qb.WriteString(`" WHERE `)
 	b.builder.cond.writeSQL(qb)
-	opts.Args = b.builder.cond.appendArgs(opts.Args)
+	args = b.builder.cond.appendArgs(args)
 	qb.WriteString(` RETURNING `)
 	qb.WriteString(retSQL)
 	qb.WriteString(`;`)
 
 	querySQL := table.getUpdateSQL(qb)
 	putQueryBuffer(qb)
-	return querySQL, colMap, nil
+	return querySQL, colMap, args, nil
 }
 
 func (b DeleteReturningBuilder[T]) Run(ctx context.Context, cache bool) ([]T, error) {
@@ -480,38 +552,33 @@ func (b DeleteReturningBuilder[T]) Run(ctx context.Context, cache bool) ([]T, er
 			Include("dema_operation", "DELETE").
 			Include("dema_expected", "connection from pool")
 	}
-	defer b.builder.db.pool.Put(conn)
 
-	return b.executeWithConn(conn, table, isPtrModel, cache)
+	results, err := b.executeWithConn(ctx, conn, table, isPtrModel, cache)
+	b.builder.db.pool.Put(conn)
+	return results, err
 }
 
-func (b DeleteReturningBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, isPtrModel bool, cache bool) ([]T, error) {
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
+func (b DeleteReturningBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn, table *tableInfo, isPtrModel bool, cache bool) ([]T, error) {
+	scratch := getExecScratch()
 
 	var querySQL string
 	var colMap []*colInfo
 
 	if eq, ok := b.builder.cond.(fastEqualCondition); ok {
-		if col := table.colByName[eq.equalCol()]; col != nil {
-			if b.numFields == 0 || (b.numFields == 1 && b.field0 == nil) {
+		if col := table.findCol(eq.equalCol()); col != nil {
+			if b.numFields == 0 {
 				querySQL = col.deleteReturningAllSQL
 				colMap = nil
-				opts.Args = append(opts.Args, eq.equalArg())
+				scratch.args = appendNamedArg(scratch.args, eq.equalArg())
 			} else if b.numFields == 1 {
-				retName := extractReturningColName(b.field0)
-				if retName == "" || retName == "*" {
-					querySQL = col.deleteReturningAllSQL
-					colMap = nil
-					opts.Args = append(opts.Args, eq.equalArg())
-				} else if retName == col.name {
+				if b.col0 == col.name {
 					querySQL = col.deleteReturningSelfSQL
 					colMap = col.singleColMap
-					opts.Args = append(opts.Args, eq.equalArg())
-				} else if retCol := table.colByName[retName]; retCol != nil {
+					scratch.args = appendNamedArg(scratch.args, eq.equalArg())
+				} else if retCol := table.findCol(b.col0); retCol != nil {
 					querySQL = table.getFastDeleteReturningSQL(col, retCol)
 					colMap = retCol.singleColMap
-					opts.Args = append(opts.Args, eq.equalArg())
+					scratch.args = appendNamedArg(scratch.args, eq.equalArg())
 				}
 			}
 		}
@@ -519,95 +586,51 @@ func (b DeleteReturningBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tab
 
 	if querySQL == "" {
 		var err error
-		querySQL, colMap, err = b.buildSQL(table, opts)
+		var args []driver.NamedValue
+		querySQL, colMap, args, err = b.buildSQL(table, scratch.args)
+		scratch.args = args
 		if err != nil {
-			putExecOptions(opts)
+			putExecScratch(scratch)
 			return nil, err
 		}
 	}
 
-	var results []T
-	if isPtrModel {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			elem := reflect.New(table.typ)
-			p := elem.UnsafePointer()
-			var err error
-			if len(colMap) == 0 {
-				err = table.scanRowDirectPtr(stmt, p)
-			} else {
-				err = table.scanRowMappedPtr(stmt, colMap, p)
-			}
-			if err != nil {
-				return err
-			}
-			results = append(results, elem.Interface().(T))
-			return nil
-		}
-	} else {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			idx := len(results)
-			if idx == cap(results) {
-				newCap := cap(results) * 2
-				if newCap == 0 {
-					newCap = 1
-				}
-				newRes := make([]T, len(results), newCap)
-				copy(newRes, results)
-				results = newRes
-			}
-			results = results[:idx+1]
-			rowPtr := unsafe.Pointer(&results[idx])
-			var err error
-			if len(colMap) == 0 {
-				err = table.scanRowDirectPtr(stmt, rowPtr)
-			} else {
-				err = table.scanRowMappedPtr(stmt, colMap, rowPtr)
-			}
-			if err != nil {
-				results = results[:idx]
-				return err
-			}
-			return nil
-		}
-	}
-
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, querySQL, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, querySQL, opts)
-	}
-	putExecOptions(opts)
-
+	rows, err := conn.queryRows(ctx, querySQL, cache, scratch.args)
 	if err != nil {
+		putExecScratch(scratch)
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "DELETE").
 			Include("dema_expected", "successful execution")
 	}
-	return results, nil
+
+	results, err := scanReturningRows[T](rows, table, colMap, isPtrModel, scratch, "DELETE")
+	putExecScratch(scratch)
+	return results, err
 }
 
 type InsertBuilder[T any] struct {
-	db        *DB
-	table     *tableInfo
-	single    T
-	hasSingle bool
-	rows      []T
+	db         *DB
+	table      *tableInfo
+	single     T
+	hasSingle  bool
+	isPtrModel bool
+	rows       []T
 }
 
 func (db *DB) InsertInto[T any](rows ...T) InsertBuilder[T] {
-	typ, _ := getModelType[T]()
+	typ, isPtr := getModelType[T]()
 	var table *tableInfo
 	if typ != nil {
 		table = db.tableInfo(typ)
 	}
 	if len(rows) == 1 {
 		return InsertBuilder[T]{
-			db:        db,
-			table:     table,
-			single:    rows[0],
-			hasSingle: true,
+			db:         db,
+			table:      table,
+			single:     rows[0],
+			hasSingle:  true,
+			isPtrModel: isPtr,
 		}
 	}
 	var r []T
@@ -616,9 +639,10 @@ func (db *DB) InsertInto[T any](rows ...T) InsertBuilder[T] {
 		copy(r, rows)
 	}
 	return InsertBuilder[T]{
-		db:    db,
-		table: table,
-		rows:  r,
+		db:         db,
+		table:      table,
+		isPtrModel: isPtr,
+		rows:       r,
 	}
 }
 
@@ -638,28 +662,70 @@ func (b InsertBuilder[T]) Values(rows ...T) InsertBuilder[T] {
 
 func (b InsertBuilder[T]) Returning(fields ...any) InsertReturningBuilder[T] {
 	if len(fields) == 0 {
-		return InsertReturningBuilder[T]{
-			builder:   b,
-			numFields: 0,
-		}
+		return InsertReturningBuilder[T]{builder: b}
 	}
 	if len(fields) == 1 {
+		col0 := extractReturningColName(fields[0])
+		if col0 == "" || col0 == "*" {
+			return InsertReturningBuilder[T]{builder: b}
+		}
 		return InsertReturningBuilder[T]{
 			builder:   b,
-			field0:    fields[0],
+			col0:      col0,
 			numFields: 1,
 		}
 	}
 	return InsertReturningBuilder[T]{
 		builder:   b,
-		fields:    fields,
+		cols:      collectReturningCols(fields),
 		numFields: 2,
 	}
 }
 
 func (b InsertBuilder[T]) Run(ctx context.Context, cache bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if b.hasSingle {
-		return b.db.Insert(ctx, b.single, cache)
+		table := b.table
+		typ, isPtr := getModelType[T]()
+		if table == nil {
+			var err error
+			table, err = b.db.getTableInfo(typ)
+			if err != nil {
+				return err
+			}
+		}
+		var p unsafe.Pointer
+		if isPtr {
+			p = *(*unsafe.Pointer)(unsafe.Pointer(&b.single))
+			if p == nil {
+				return nil
+			}
+		} else {
+			p = unsafe.Pointer(&b.single)
+		}
+		if table.onInsert != nil {
+			rowPtr := reflect.New(table.typ)
+			copy(unsafe.Slice((*byte)(rowPtr.UnsafePointer()), table.typ.Size()), unsafe.Slice((*byte)(p), table.typ.Size()))
+			if err := table.onInsert(rowPtr.Interface()); err != nil {
+				return lumo.WrapError(err).
+					Include("dema_table", table.name).
+					Include("dema_operation", "INSERT").
+					Include("dema_expected", "onInsert hook validation")
+			}
+			p = rowPtr.UnsafePointer()
+		}
+		conn, err := b.db.pool.Take(ctx)
+		if err != nil {
+			return lumo.WrapError(err).
+				Include("dema_table", table.name).
+				Include("dema_operation", "INSERT").
+				Include("dema_expected", "connection from pool")
+		}
+		err = executeInsertSingle(ctx, conn, table, p, cache)
+		b.db.pool.Put(conn)
+		return err
 	}
 	if len(b.rows) == 0 {
 		return nil
@@ -669,9 +735,9 @@ func (b InsertBuilder[T]) Run(ctx context.Context, cache bool) error {
 
 type InsertReturningBuilder[T any] struct {
 	builder   InsertBuilder[T]
-	field0    any
+	col0      string
+	cols      []string
 	numFields uint8
-	fields    []any
 }
 
 func (b InsertReturningBuilder[T]) Values(rows ...T) InsertReturningBuilder[T] {
@@ -681,26 +747,34 @@ func (b InsertReturningBuilder[T]) Values(rows ...T) InsertReturningBuilder[T] {
 
 func (b InsertReturningBuilder[T]) Returning(fields ...any) InsertReturningBuilder[T] {
 	if len(fields) == 0 {
-		b.field0 = nil
-		b.fields = nil
+		b.col0 = ""
+		b.cols = nil
 		b.numFields = 0
 		return b
 	}
 	if len(fields) == 1 {
-		b.field0 = fields[0]
-		b.fields = nil
+		col0 := extractReturningColName(fields[0])
+		if col0 == "" || col0 == "*" {
+			b.col0 = ""
+			b.cols = nil
+			b.numFields = 0
+			return b
+		}
+		b.col0 = col0
+		b.cols = nil
 		b.numFields = 1
 		return b
 	}
-	b.fields = fields
+	b.col0 = ""
+	b.cols = collectReturningCols(fields)
 	b.numFields = 2
 	return b
 }
 
 func (b InsertReturningBuilder[T]) SQL() (string, error) {
 	table := b.builder.table
+	typ, isPtrModel := getModelType[T]()
 	if table == nil {
-		typ, _ := getModelType[T]()
 		var err error
 		table, err = b.builder.db.getTableInfo(typ)
 		if err != nil {
@@ -719,64 +793,67 @@ func (b InsertReturningBuilder[T]) SQL() (string, error) {
 	} else {
 		row = b.builder.rows[0]
 	}
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
-	sql, _, err := b.buildSingleRowSQL(table, row, opts)
-	putExecOptions(opts)
+	scratch := getExecScratch()
+	sql, _, args, err := b.buildSingleRowSQL(table, isPtrModel, row, scratch.args)
+	scratch.args = args
+	putExecScratch(scratch)
 	return sql, err
 }
 
-func (b InsertReturningBuilder[T]) buildSingleRowSQL(table *tableInfo, row T, opts *sqlitex.ExecOptions) (string, []*colInfo, error) {
-	colMap, retSQL, err := resolveReturningCols(table, b.numFields, b.field0, b.fields)
+func (b InsertReturningBuilder[T]) buildSingleRowSQL(table *tableInfo, isPtrModel bool, row T, args []driver.NamedValue) (string, []*colInfo, []driver.NamedValue, error) {
+	colMap, retSQL, err := resolveReturningCols(table, b.numFields, b.col0, b.cols)
 	if err != nil {
-		return "", nil, err
+		return "", nil, args, err
 	}
 
 	var p unsafe.Pointer
-	if isPtrModel := table.typ != reflect.TypeOf(row); isPtrModel {
+	if isPtrModel {
 		p = *(*unsafe.Pointer)(unsafe.Pointer(&row))
 	} else {
 		p = unsafe.Pointer(&row)
 	}
 
 	mask := table.getNonZeroColMask(p)
-	var activeCols []*colInfo
-	for i, col := range table.allCols {
-		if (mask & (uint64(1) << i)) != 0 {
-			activeCols = append(activeCols, col)
-		}
-	}
-
 	qb := getQueryBuffer()
 	qb.WriteString(`INSERT INTO "`)
 	qb.WriteString(table.name)
-	if len(activeCols) == 0 {
+	if mask == 0 {
 		qb.WriteString(`" DEFAULT VALUES RETURNING `)
 	} else {
 		qb.WriteString(`" (`)
-		for i, col := range activeCols {
-			if i > 0 {
+		first := true
+		for i, col := range table.allCols {
+			if (mask & (uint64(1) << i)) == 0 {
+				continue
+			}
+			if !first {
 				qb.WriteString(", ")
 			}
+			first = false
 			qb.WriteString(`"`)
 			qb.WriteString(col.name)
 			qb.WriteString(`"`)
 		}
 		qb.WriteString(") VALUES (")
-		for i, col := range activeCols {
-			if i > 0 {
+		first = true
+		for i, col := range table.allCols {
+			if (mask & (uint64(1) << i)) == 0 {
+				continue
+			}
+			if !first {
 				qb.WriteString(", ")
 			}
+			first = false
 			qb.WriteString("?")
-			val, _, err := col.extractValue(p)
+			val, err := col.extractValue(p)
 			if err != nil {
 				putQueryBuffer(qb)
-				return "", nil, lumo.WrapError(err).
+				return "", nil, args, lumo.WrapError(err).
 					Include("dema_table", table.name).
 					Include("dema_operation", "INSERT").
 					Include("dema_expected", "field value extraction")
 			}
-			opts.Args = append(opts.Args, val)
+			args = appendNamedArg(args, val)
 		}
 		qb.WriteString(") RETURNING ")
 	}
@@ -785,7 +862,7 @@ func (b InsertReturningBuilder[T]) buildSingleRowSQL(table *tableInfo, row T, op
 
 	sql := table.getSelectSQL(qb.buf)
 	putQueryBuffer(qb)
-	return sql, colMap, nil
+	return sql, colMap, args, nil
 }
 
 func (b InsertReturningBuilder[T]) Run(ctx context.Context, cache bool) ([]T, error) {
@@ -813,37 +890,36 @@ func (b InsertReturningBuilder[T]) Run(ctx context.Context, cache bool) ([]T, er
 			Include("dema_operation", "INSERT").
 			Include("dema_expected", "connection from pool")
 	}
-	defer b.builder.db.pool.Put(conn)
 
-	return b.executeWithConn(conn, table, isPtrModel, cache)
+	results, err := b.executeWithConn(ctx, conn, table, isPtrModel, cache)
+	b.builder.db.pool.Put(conn)
+	return results, err
 }
 
-func (b InsertReturningBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, isPtrModel bool, cache bool) ([]T, error) {
+func (b InsertReturningBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn, table *tableInfo, isPtrModel bool, cache bool) ([]T, error) {
 	n := 1
 	if !b.builder.hasSingle {
 		n = len(b.builder.rows)
 	}
 	results := make([]T, 0, n)
 
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
+	scratch := getExecScratch()
 
 	var colMap []*colInfo
 	var useFastInsertPlan bool
 
-	if b.numFields == 0 || (b.numFields == 1 && b.field0 == nil) {
+	if b.numFields == 0 {
 		useFastInsertPlan = true
 		colMap = nil
 	} else if b.numFields == 1 {
-		retName := extractReturningColName(b.field0)
-		if retName == "" || retName == "*" {
+		if b.col0 == "" || b.col0 == "*" {
 			useFastInsertPlan = true
 			colMap = nil
 		} else {
-			col := table.colByName[retName]
+			col := table.colByName[b.col0]
 			if col == nil {
-				putExecOptions(opts)
-				return nil, lumo.WrapString("unknown column in RETURNING: %s", retName).
+				putExecScratch(scratch)
+				return nil, lumo.WrapString("unknown column in RETURNING: %s", b.col0).
 					Include("dema_table", table.name).
 					Include("dema_operation", "RETURNING").
 					Include("dema_expected", "valid table column")
@@ -852,31 +928,156 @@ func (b InsertReturningBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tab
 		}
 	} else {
 		var err error
-		colMap, _, err = parseReturningCols(table, b.fields)
+		colMap, _, err = parseReturningColNames(table, b.cols)
 		if err != nil {
-			putExecOptions(opts)
+			putExecScratch(scratch)
 			return nil, err
 		}
 	}
 
+	numCols := len(table.allCols)
+	if len(colMap) > 0 {
+		numCols = len(colMap)
+	}
+	dest := scratch.ensureDest(numCols)
+
+	if b.builder.hasSingle {
+		var err error
+		results, err = executeInsertReturningRow(ctx, conn, table, isPtrModel, cache, useFastInsertPlan, b, scratch, colMap, dest, results, b.builder.single)
+		putExecScratch(scratch)
+		if err != nil {
+			return nil, err
+		}
+		return results, nil
+	}
+
+	for _, row := range b.builder.rows {
+		var err error
+		results, err = executeInsertReturningRow(ctx, conn, table, isPtrModel, cache, useFastInsertPlan, b, scratch, colMap, dest, results, row)
+		if err != nil {
+			putExecScratch(scratch)
+			return nil, err
+		}
+	}
+
+	putExecScratch(scratch)
+	return results, nil
+}
+
+func executeInsertReturningRow[T any](
+	ctx context.Context,
+	conn *pooledConn,
+	table *tableInfo,
+	isPtrModel bool,
+	cache bool,
+	useFastInsertPlan bool,
+	b InsertReturningBuilder[T],
+	scratch *execScratch,
+	colMap []*colInfo,
+	dest []driver.Value,
+	results []T,
+	row T,
+) ([]T, error) {
+	if table.onInsert != nil {
+		rowPtr := reflect.New(table.typ)
+		var p unsafe.Pointer
+		if isPtrModel {
+			p = *(*unsafe.Pointer)(unsafe.Pointer(&row))
+		} else {
+			p = unsafe.Pointer(&row)
+		}
+		copy(unsafe.Slice((*byte)(rowPtr.UnsafePointer()), table.typ.Size()), unsafe.Slice((*byte)(p), table.typ.Size()))
+		if err := table.onInsert(rowPtr.Interface()); err != nil {
+			return nil, lumo.WrapError(err).
+				Include("dema_table", table.name).
+				Include("dema_operation", "INSERT").
+				Include("dema_expected", "onInsert hook validation")
+		}
+		if isPtrModel {
+			row = rowPtr.Interface().(T)
+		} else {
+			row = rowPtr.Elem().Interface().(T)
+		}
+	}
+
+	clear(scratch.args)
+	scratch.args = scratch.args[:0]
+	var sql string
+
+	var p unsafe.Pointer
 	if isPtrModel {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			elem := reflect.New(table.typ)
-			p := elem.UnsafePointer()
-			var err error
-			if len(colMap) == 0 {
-				err = table.scanRowDirectPtr(stmt, p)
-			} else {
-				err = table.scanRowMappedPtr(stmt, colMap, p)
-			}
+		p = *(*unsafe.Pointer)(unsafe.Pointer(&row))
+	} else {
+		p = unsafe.Pointer(&row)
+	}
+	if p == nil {
+		return results, nil
+	}
+
+	if useFastInsertPlan {
+		mask := table.getNonZeroColMask(p)
+		var cols []*colInfo
+		sql, cols = table.getInsertReturningPlan(mask)
+		namedArgs := scratch.resetArgsCap(len(cols))
+		for i, col := range cols {
+			val, err := col.extractValue(p)
 			if err != nil {
-				return err
+				return nil, lumo.WrapError(err).
+					Include("dema_table", table.name).
+					Include("dema_operation", "INSERT").
+					Include("dema_expected", "field value extraction")
 			}
-			results = append(results, elem.Interface().(T))
-			return nil
+			namedArgs[i] = driver.NamedValue{Ordinal: i + 1, Value: val}
 		}
 	} else {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
+		var err error
+		var args []driver.NamedValue
+		sql, _, args, err = b.buildSingleRowSQL(table, isPtrModel, row, scratch.args)
+		scratch.args = args
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	rows, err := conn.queryRows(ctx, sql, cache, scratch.args)
+	if err != nil {
+		return nil, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", "INSERT").
+			Include("dema_expected", "row insertion")
+	}
+
+	for {
+		err = rows.Next(dest)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			_ = rows.Close()
+			return nil, lumo.WrapError(err).
+				Include("dema_table", table.name).
+				Include("dema_operation", "INSERT").
+				Include("dema_expected", "row insertion")
+		}
+
+		if isPtrModel {
+			elem := reflect.New(table.typ)
+			ep := elem.UnsafePointer()
+			var scanErr error
+			if len(colMap) == 0 {
+				scanErr = table.scanRowDirectVals(dest, ep)
+			} else {
+				scanErr = table.scanRowMappedVals(dest, colMap, ep)
+			}
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, lumo.WrapError(scanErr).
+					Include("dema_table", table.name).
+					Include("dema_operation", "INSERT").
+					Include("dema_expected", "row insertion")
+			}
+			results = append(results, elem.Interface().(T))
+		} else {
 			idx := len(results)
 			if idx == cap(results) {
 				newCap := cap(results) * 2
@@ -889,106 +1090,29 @@ func (b InsertReturningBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tab
 			}
 			results = results[:idx+1]
 			rowPtr := unsafe.Pointer(&results[idx])
-			var err error
+			var scanErr error
 			if len(colMap) == 0 {
-				err = table.scanRowDirectPtr(stmt, rowPtr)
+				scanErr = table.scanRowDirectVals(dest, rowPtr)
 			} else {
-				err = table.scanRowMappedPtr(stmt, colMap, rowPtr)
+				scanErr = table.scanRowMappedVals(dest, colMap, rowPtr)
 			}
-			if err != nil {
-				results = results[:idx]
-				return err
-			}
-			return nil
-		}
-	}
-
-	if b.builder.hasSingle {
-		if err := executeInsertReturningRow(conn, table, isPtrModel, cache, useFastInsertPlan, b, opts, b.builder.single); err != nil {
-			putExecOptions(opts)
-			return nil, err
-		}
-	} else {
-		for _, row := range b.builder.rows {
-			if err := executeInsertReturningRow(conn, table, isPtrModel, cache, useFastInsertPlan, b, opts, row); err != nil {
-				putExecOptions(opts)
-				return nil, err
-			}
-		}
-	}
-
-	putExecOptions(opts)
-	return results, nil
-}
-
-func executeInsertReturningRow[T any](conn *sqlite.Conn, table *tableInfo, isPtrModel bool, cache bool, useFastInsertPlan bool, b InsertReturningBuilder[T], opts *sqlitex.ExecOptions, row T) error {
-	if table.onInsert != nil {
-		rowPtr := reflect.New(table.typ)
-		var p unsafe.Pointer
-		if isPtrModel {
-			p = *(*unsafe.Pointer)(unsafe.Pointer(&row))
-		} else {
-			p = unsafe.Pointer(&row)
-		}
-		copy(unsafe.Slice((*byte)(rowPtr.UnsafePointer()), table.typ.Size()), unsafe.Slice((*byte)(p), table.typ.Size()))
-		if err := table.onInsert(rowPtr.Interface()); err != nil {
-			return lumo.WrapError(err).
-				Include("dema_table", table.name).
-				Include("dema_operation", "INSERT").
-				Include("dema_expected", "onInsert hook validation")
-		}
-		if isPtrModel {
-			row = rowPtr.Interface().(T)
-		} else {
-			row = rowPtr.Elem().Interface().(T)
-		}
-	}
-
-	opts.Args = opts.Args[:0]
-	var sql string
-
-	var p unsafe.Pointer
-	if isPtrModel {
-		p = *(*unsafe.Pointer)(unsafe.Pointer(&row))
-	} else {
-		p = unsafe.Pointer(&row)
-	}
-
-	if useFastInsertPlan {
-		mask := table.getNonZeroColMask(p)
-		var cols []*colInfo
-		sql, cols = table.getInsertReturningPlan(mask)
-		for _, col := range cols {
-			val, _, err := col.extractValue(p)
-			if err != nil {
-				return lumo.WrapError(err).
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, lumo.WrapError(scanErr).
 					Include("dema_table", table.name).
 					Include("dema_operation", "INSERT").
-					Include("dema_expected", "field value extraction")
+					Include("dema_expected", "row insertion")
 			}
-			opts.Args = append(opts.Args, val)
-		}
-	} else {
-		var err error
-		sql, _, err = b.buildSingleRowSQL(table, row, opts)
-		if err != nil {
-			return err
 		}
 	}
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, sql, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, sql, opts)
-	}
-	if err != nil {
-		return lumo.WrapError(err).
+	if err := rows.Close(); err != nil {
+		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "INSERT").
 			Include("dema_expected", "row insertion")
 	}
-	return nil
+	return results, nil
 }
 
 func Insert[T any](args ...any) InsertBuilder[T] {
@@ -1030,18 +1154,17 @@ func Insert[T any](args ...any) InsertBuilder[T] {
 	}
 
 	var table *tableInfo
-	if db != nil {
-		typ, _ := getModelType[T]()
-		if typ != nil {
-			table = db.tableInfo(typ)
-		}
+	typ, isPtr := getModelType[T]()
+	if db != nil && typ != nil {
+		table = db.tableInfo(typ)
 	}
 
 	return InsertBuilder[T]{
-		db:        db,
-		table:     table,
-		single:    single,
-		hasSingle: hasSingle,
-		rows:      rows,
+		db:         db,
+		table:      table,
+		single:     single,
+		hasSingle:  hasSingle,
+		isPtrModel: isPtr,
+		rows:       rows,
 	}
 }

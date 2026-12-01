@@ -7,19 +7,21 @@ import (
 	"unsafe"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 type Tx struct {
 	db   *DB
-	conn *sqlite.Conn
+	conn *pooledConn
 	ctx  context.Context
 	mu   sync.Mutex
 	done bool
 }
 
 func (db *DB) Transaction(ctx context.Context) (*Tx, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	conn, err := db.pool.Take(ctx)
 	if err != nil {
 		return nil, lumo.WrapError(err).
@@ -28,7 +30,7 @@ func (db *DB) Transaction(ctx context.Context) (*Tx, error) {
 			Include("dema_expected", "connection from pool")
 	}
 
-	if err := sqlitex.Execute(conn, "BEGIN;", nil); err != nil {
+	if err := conn.execSingle(ctx, "BEGIN;", false, nil); err != nil {
 		db.pool.Put(conn)
 		return nil, lumo.WrapError(err).
 			Include("dema_table", "").
@@ -56,7 +58,7 @@ func (tx *Tx) Commit() error {
 	tx.done = true
 	defer tx.db.pool.Put(tx.conn)
 
-	if err := sqlitex.Execute(tx.conn, "COMMIT;", nil); err != nil {
+	if _, err := tx.conn.raw.ExecContext(context.Background(), "COMMIT;", nil); err != nil {
 		return lumo.WrapError(err).
 			Include("dema_table", "").
 			Include("dema_operation", "COMMIT").
@@ -75,11 +77,8 @@ func (tx *Tx) Rollback() error {
 	tx.done = true
 	defer tx.db.pool.Put(tx.conn)
 
-	oldCh := tx.conn.SetInterrupt(nil)
-	defer tx.conn.SetInterrupt(oldCh)
-
-	if !tx.conn.AutocommitEnabled() {
-		if err := sqlitex.Execute(tx.conn, "ROLLBACK;", nil); err != nil {
+	if !tx.conn.raw.AutoCommit() {
+		if _, err := tx.conn.raw.ExecContext(context.Background(), "ROLLBACK;", nil); err != nil {
 			return lumo.WrapError(err).
 				Include("dema_table", "").
 				Include("dema_operation", "ROLLBACK").
@@ -154,95 +153,13 @@ func (b *TxSelectBuilder[T]) Run(cache bool) ([]T, error) {
 		}
 	}
 
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
+	scratch := getExecScratch()
+	querySQL, args := b.builder.buildSQL(table, scratch.args)
+	scratch.args = args
 
-	querySQL := b.builder.buildSQL(table, opts)
-
-	if b.builder.hasLim && b.builder.limit == 1 && !isPtrModel {
-		results := make([]T, 1)
-		rowPtr := unsafe.Pointer(&results[0])
-		initialArgsLen := len(opts.Args)
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			opts.Args = append(opts.Args, nil)
-			return table.scanRowDirectPtr(stmt, rowPtr)
-		}
-
-		var err error
-		if cache {
-			err = sqlitex.Execute(b.tx.conn, querySQL, opts)
-		} else {
-			err = sqlitex.ExecuteTransient(b.tx.conn, querySQL, opts)
-		}
-		found := len(opts.Args) > initialArgsLen
-		putExecOptions(opts)
-
-		if err != nil {
-			return nil, lumo.WrapError(err).
-				Include("dema_table", table.name).
-				Include("dema_operation", "SELECT").
-				Include("dema_expected", "successful execution")
-		}
-
-		if !found {
-			return results[:0], nil
-		}
-		return results, nil
-	}
-
-	capHint := 16
-	if b.builder.hasLim && b.builder.limit > 0 {
-		capHint = b.builder.limit
-	}
-	results := make([]T, 0, capHint)
-
-	if isPtrModel {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			elem := reflect.New(table.typ)
-			if err := table.scanRowDirectPtr(stmt, elem.UnsafePointer()); err != nil {
-				return err
-			}
-			results = append(results, elem.Interface().(T))
-			return nil
-		}
-	} else {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			idx := len(results)
-			if idx == cap(results) {
-				newCap := cap(results) * 2
-				if newCap == 0 {
-					newCap = 4
-				}
-				newRes := make([]T, len(results), newCap)
-				copy(newRes, results)
-				results = newRes
-			}
-			results = results[:idx+1]
-			rowPtr := unsafe.Pointer(&results[idx])
-			if err := table.scanRowDirectPtr(stmt, rowPtr); err != nil {
-				results = results[:idx]
-				return err
-			}
-			return nil
-		}
-	}
-
-	var err error
-	if cache {
-		err = sqlitex.Execute(b.tx.conn, querySQL, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(b.tx.conn, querySQL, opts)
-	}
-	putExecOptions(opts)
-
-	if err != nil {
-		return nil, lumo.WrapError(err).
-			Include("dema_table", table.name).
-			Include("dema_operation", "SELECT").
-			Include("dema_expected", "successful execution")
-	}
-
-	return results, nil
+	results, err := executeSelectSQL[T](b.tx.ctx, b.tx.conn, table, isPtrModel, cache, b.builder.hasLim, b.builder.limit, querySQL, scratch)
+	putExecScratch(scratch)
+	return results, err
 }
 
 func (tx *Tx) Insert(args ...any) error {
@@ -253,16 +170,29 @@ func (tx *Tx) Insert(args ...any) error {
 		return nil
 	}
 
+	cache := true
 	var row any
-	if len(args) == 1 {
-		row = args[0]
-	} else if len(args) == 2 {
-		if _, ok := args[0].(context.Context); ok {
-			row = args[1]
+	singleCandidate := true
+	for _, arg := range args {
+		if arg == nil {
+			continue
+		}
+		switch a := arg.(type) {
+		case context.Context:
+			// tx uses its bound context
+		case bool:
+			cache = a
+		default:
+			if row == nil && singleCandidate {
+				row = arg
+			} else {
+				singleCandidate = false
+				row = nil
+			}
 		}
 	}
 
-	if row != nil {
+	if row != nil && singleCandidate {
 		if p, typ, ok := extractSingleRow(row); ok {
 			table, err := tx.db.getTableInfo(typ)
 			if err != nil {
@@ -279,14 +209,15 @@ func (tx *Tx) Insert(args ...any) error {
 				}
 				p = rowPtr.UnsafePointer()
 			}
-			return executeInsertSingle(tx.conn, table, p, true)
+			return executeInsertSingle(tx.ctx, tx.conn, table, p, cache)
 		}
 	}
 
-	_, rowVals, err := parseContextAndRows(args)
+	_, parsedCache, rowVals, err := parseContextCacheAndRows(args)
 	if err != nil || len(rowVals) == 0 {
 		return err
 	}
+	cache = parsedCache
 
 	typ := rowVals[0].Type()
 	table, err := tx.db.getTableInfo(typ)
@@ -308,7 +239,7 @@ func (tx *Tx) Insert(args ...any) error {
 		}
 	}
 
-	return executeInsertRowVals(tx.conn, table, rowVals, true)
+	return executeInsertRowVals(tx.ctx, tx.conn, table, rowVals, cache)
 }
 
 func (tx *Tx) Upsert(args ...any) error {
@@ -319,16 +250,29 @@ func (tx *Tx) Upsert(args ...any) error {
 		return nil
 	}
 
+	cache := true
 	var row any
-	if len(args) == 1 {
-		row = args[0]
-	} else if len(args) == 2 {
-		if _, ok := args[0].(context.Context); ok {
-			row = args[1]
+	singleCandidate := true
+	for _, arg := range args {
+		if arg == nil {
+			continue
+		}
+		switch a := arg.(type) {
+		case context.Context:
+			// tx uses its bound context
+		case bool:
+			cache = a
+		default:
+			if row == nil && singleCandidate {
+				row = arg
+			} else {
+				singleCandidate = false
+				row = nil
+			}
 		}
 	}
 
-	if row != nil {
+	if row != nil && singleCandidate {
 		if p, typ, ok := extractSingleRow(row); ok {
 			table, err := tx.db.getTableInfo(typ)
 			if err != nil {
@@ -351,14 +295,15 @@ func (tx *Tx) Upsert(args ...any) error {
 				}
 				p = rowPtr.UnsafePointer()
 			}
-			return executeUpsertSingle(tx.conn, table, p, true)
+			return executeUpsertSingle(tx.ctx, tx.conn, table, p, cache)
 		}
 	}
 
-	_, rowVals, err := parseContextAndRows(args)
+	_, parsedCache, rowVals, err := parseContextCacheAndRows(args)
 	if err != nil || len(rowVals) == 0 {
 		return err
 	}
+	cache = parsedCache
 
 	typ := rowVals[0].Type()
 	table, err := tx.db.getTableInfo(typ)
@@ -387,7 +332,7 @@ func (tx *Tx) Upsert(args ...any) error {
 		}
 	}
 
-	return executeUpsertRowVals(tx.conn, table, rowVals, true)
+	return executeUpsertRowVals(tx.ctx, tx.conn, table, rowVals, cache)
 }
 
 type TxUpdateBuilder[T any] struct {
@@ -432,7 +377,7 @@ func (b *TxUpdateBuilder[T]) Run(cache bool) error {
 		}
 	}
 
-	return b.builder.executeWithConn(b.tx.conn, table, cache)
+	return b.builder.executeWithConn(b.tx.ctx, b.tx.conn, table, cache)
 }
 
 func (b *TxUpdateBuilder[T]) Returning(fields ...any) *TxUpdateReturningBuilder[T] {
@@ -485,7 +430,7 @@ func (b *TxUpdateReturningBuilder[T]) Run(cache bool) ([]T, error) {
 		}
 	}
 
-	return b.builder.executeWithConn(b.tx.conn, table, isPtrModel, cache)
+	return b.builder.executeWithConn(b.tx.ctx, b.tx.conn, table, isPtrModel, cache)
 }
 
 func (tx *Tx) UpdateRow(args ...any) error {
@@ -531,7 +476,7 @@ func (tx *Tx) UpdateRow(args ...any) error {
 				}
 				p = rowPtr.UnsafePointer()
 			}
-			return executeUpdateRowSingle(tx.conn, table, p, true)
+			return executeUpdateRowSingle(tx.ctx, tx.conn, table, p, true)
 		}
 	}
 
@@ -562,7 +507,7 @@ func (tx *Tx) UpdateRow(args ...any) error {
 		rowVal = rowPtr.Elem()
 	}
 
-	return executeUpdateRowVal(tx.conn, table, rowVal, true)
+	return executeUpdateRowVal(tx.ctx, tx.conn, table, rowVal, true)
 }
 
 type TxDeleteBuilder[T any] struct {
@@ -609,7 +554,7 @@ func (b *TxDeleteBuilder[T]) Run(cache bool) error {
 		}
 	}
 
-	return b.builder.executeWithConn(b.tx.conn, table, cache)
+	return b.builder.executeWithConn(b.tx.ctx, b.tx.conn, table, cache)
 }
 
 func (b *TxDeleteBuilder[T]) Returning(fields ...any) *TxDeleteReturningBuilder[T] {
@@ -657,7 +602,7 @@ func (b *TxDeleteReturningBuilder[T]) Run(cache bool) ([]T, error) {
 		}
 	}
 
-	return b.builder.executeWithConn(b.tx.conn, table, isPtrModel, cache)
+	return b.builder.executeWithConn(b.tx.ctx, b.tx.conn, table, isPtrModel, cache)
 }
 
 func (tx *Tx) InsertInto[T any](rows ...T) TxInsertBuilder[T] {
@@ -687,6 +632,38 @@ func (b TxInsertBuilder[T]) Returning(fields ...any) TxInsertReturningBuilder[T]
 func (b TxInsertBuilder[T]) Run(cache bool) error {
 	if err := b.tx.checkActive(); err != nil {
 		return err
+	}
+	if b.builder.hasSingle {
+		table := b.builder.table
+		typ, isPtr := getModelType[T]()
+		if table == nil {
+			var err error
+			table, err = b.tx.db.getTableInfo(typ)
+			if err != nil {
+				return err
+			}
+		}
+		var p unsafe.Pointer
+		if isPtr {
+			p = *(*unsafe.Pointer)(unsafe.Pointer(&b.builder.single))
+			if p == nil {
+				return nil
+			}
+		} else {
+			p = unsafe.Pointer(&b.builder.single)
+		}
+		if table.onInsert != nil {
+			rowPtr := reflect.New(table.typ)
+			copy(unsafe.Slice((*byte)(rowPtr.UnsafePointer()), table.typ.Size()), unsafe.Slice((*byte)(p), table.typ.Size()))
+			if err := table.onInsert(rowPtr.Interface()); err != nil {
+				return lumo.WrapError(err).
+					Include("dema_table", table.name).
+					Include("dema_operation", "INSERT").
+					Include("dema_expected", "onInsert hook validation")
+			}
+			p = rowPtr.UnsafePointer()
+		}
+		return executeInsertSingle(b.tx.ctx, b.tx.conn, table, p, cache)
 	}
 	if len(b.builder.rows) == 0 {
 		return nil
@@ -722,7 +699,7 @@ func (b TxInsertReturningBuilder[T]) Run(cache bool) ([]T, error) {
 			return nil, err
 		}
 	}
-	return b.builder.executeWithConn(b.tx.conn, table, isPtrModel, cache)
+	return b.builder.executeWithConn(b.tx.ctx, b.tx.conn, table, isPtrModel, cache)
 }
 
 func (tx *Tx) RawQuery[T any](sql string, cache bool, args ...any) ([]T, error) {
@@ -732,7 +709,7 @@ func (tx *Tx) RawQuery[T any](sql string, cache bool, args ...any) ([]T, error) 
 
 	typ, _ := getModelType[T]()
 	if isScalarType(typ) {
-		return executeRawQueryScalar[T](tx.conn, sql, cache, args...)
+		return executeRawQueryScalar[T](tx.ctx, tx.conn, sql, cache, args...)
 	}
 
 	table, err := tx.db.getTableInfo(typ)
@@ -740,7 +717,7 @@ func (tx *Tx) RawQuery[T any](sql string, cache bool, args ...any) ([]T, error) 
 		return nil, err
 	}
 
-	return executeRawQuery[T](tx.conn, table, sql, cache, args...)
+	return executeRawQuery[T](tx.ctx, tx.conn, table, sql, cache, args...)
 }
 
 func (tx *Tx) RawExecute(sql string, cache bool, args ...any) error {
@@ -748,7 +725,7 @@ func (tx *Tx) RawExecute(sql string, cache bool, args ...any) error {
 		return err
 	}
 
-	return executeRawExecute(tx.conn, sql, cache, args...)
+	return executeRawExecute(tx.ctx, tx.conn, sql, cache, args...)
 }
 
 type TxCountBuilder[T any] struct {
@@ -802,5 +779,5 @@ func (b *TxCountBuilder[T]) Run(cache bool) (int64, error) {
 		}
 	}
 
-	return b.builder.executeWithConn(b.tx.conn, table, cache)
+	return b.builder.executeWithConn(b.tx.ctx, b.tx.conn, table, cache)
 }

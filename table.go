@@ -16,6 +16,12 @@ var (
 	runeSliceType = reflect.TypeOf([]rune(nil))
 )
 
+type rawColMapEntry struct {
+	colsPtr *string
+	colsLen int
+	colMap  []*colInfo
+}
+
 type colInfo struct {
 	typ                    reflect.Type
 	name                   string
@@ -33,6 +39,7 @@ type colInfo struct {
 	colIdx                 int
 	kind                   reflect.Kind
 	elemKind               reflect.Kind
+	scanKind               reflect.Kind
 	isPK                   bool
 	isOmitZero             bool
 	isPtr                  bool
@@ -42,7 +49,7 @@ type colInfo struct {
 }
 
 func getModelType[T any]() (reflect.Type, bool) {
-	typ := reflect.TypeOf((*T)(nil)).Elem()
+	typ := reflect.TypeFor[T]()
 	if typ.Kind() == reflect.Pointer {
 		return typ.Elem(), true
 	}
@@ -57,6 +64,7 @@ type sqlPlan struct {
 type tableInfo struct {
 	typ                       reflect.Type
 	colByName                 map[string]*colInfo
+	colByLowerName            map[string]*colInfo
 	insertPlans               atomic.Pointer[map[uint64]*sqlPlan]
 	insertReturningPlans      atomic.Pointer[map[uint64]*sqlPlan]
 	upsertPlans               atomic.Pointer[map[uint64]*sqlPlan]
@@ -66,6 +74,7 @@ type tableInfo struct {
 	fastUpdatePlans           atomic.Pointer[map[uint32]string]
 	fastUpdateReturningPlans  atomic.Pointer[map[uint32]string]
 	fastDeleteReturningPlans  atomic.Pointer[map[uint32]string]
+	rawColMaps                atomic.Pointer[map[string]*rawColMapEntry]
 	onInsert                  func(any) error
 	onUpdate                  func(any) error
 	onDelete                  func(any) error
@@ -77,12 +86,23 @@ type tableInfo struct {
 	defaultInsertReturningSQL string
 	defaultUpsertSQL          string
 	defaultUpdateSQL          string
+	omitInsertSQL             string
+	omitInsertReturningSQL    string
+	omitUpsertSQL             string
+	omitUpdateSQL             string
+	allMask                   uint64
+	omitMask                  uint64
+	baseNonOmitMask           uint64
 	allCols                   []*colInfo
 	pkCols                    []*colInfo
 	nonPkCols                 []*colInfo
+	omitZeroCols              []*colInfo
 	defaultInsertCols         []*colInfo
 	defaultUpsertCols         []*colInfo
 	defaultUpdateCols         []*colInfo
+	omitInsertCols            []*colInfo
+	omitUpsertCols            []*colInfo
+	omitUpdateCols            []*colInfo
 	cacheMu                   sync.Mutex
 	selectMu                  sync.Mutex
 }
@@ -146,6 +166,10 @@ func inspectStruct(t reflect.Type, indexPrefix []int, baseOffset uintptr) []*col
 		isEnc := ft.Implements(encoderType) || reflect.PointerTo(ft).Implements(encoderType)
 		isDec := ft.Implements(decoderType) || reflect.PointerTo(ft).Implements(decoderType)
 		isRunes := ft == runeSliceType || (isPtr && elemType == runeSliceType)
+		scanKind := elemType.Kind()
+		if isDec || isRunes || scanKind == reflect.Slice {
+			scanKind = reflect.Invalid
+		}
 
 		col := &colInfo{
 			name:        colName,
@@ -155,6 +179,7 @@ func inspectStruct(t reflect.Type, indexPrefix []int, baseOffset uintptr) []*col
 			typ:         ft,
 			kind:        elemType.Kind(),
 			elemKind:    elemType.Kind(),
+			scanKind:    scanKind,
 			isPK:        isPK,
 			isOmitZero:  isOmitZero,
 			isPtr:       isPtr,
@@ -195,10 +220,11 @@ func newTableInfo[T any](tableName string, onInsert, onUpdate, onDelete func(*T)
 	}
 
 	info := &tableInfo{
-		name:      tableName,
-		typ:       typ,
-		allCols:   cols,
-		colByName: make(map[string]*colInfo, len(cols)),
+		name:           tableName,
+		typ:            typ,
+		allCols:        cols,
+		colByName:      make(map[string]*colInfo, len(cols)),
+		colByLowerName: make(map[string]*colInfo, len(cols)),
 	}
 	selMap := make(map[string]string)
 	info.selectCache.Store(&selMap)
@@ -215,6 +241,7 @@ func newTableInfo[T any](tableName string, onInsert, onUpdate, onDelete func(*T)
 
 	for _, col := range cols {
 		info.colByName[col.name] = col
+		info.colByLowerName[strings.ToLower(col.name)] = col
 		if col.isPK {
 			info.pkCols = append(info.pkCols, col)
 		} else {
@@ -256,6 +283,7 @@ func newTableInfo[T any](tableName string, onInsert, onUpdate, onDelete func(*T)
 	}
 
 	allMask := (uint64(1) << len(cols)) - 1
+	info.allMask = allMask
 	info.defaultInsertSQL, info.defaultInsertCols = info.getInsertPlan(allMask)
 	info.defaultInsertReturningSQL, _ = info.getInsertReturningPlan(allMask)
 
@@ -268,14 +296,18 @@ func newTableInfo[T any](tableName string, onInsert, onUpdate, onDelete func(*T)
 	for i, col := range cols {
 		if !col.isOmitZero {
 			omitMask |= (uint64(1) << i)
+		} else {
+			info.omitZeroCols = append(info.omitZeroCols, col)
 		}
 	}
+	info.baseNonOmitMask = omitMask
+	info.omitMask = omitMask
 	if omitMask != allMask {
-		info.getInsertPlan(omitMask)
-		info.getInsertReturningPlan(omitMask)
+		info.omitInsertSQL, info.omitInsertCols = info.getInsertPlan(omitMask)
+		info.omitInsertReturningSQL, _ = info.getInsertReturningPlan(omitMask)
 		if len(info.pkCols) > 0 {
-			info.getUpsertPlan(omitMask)
-			info.getUpdateRowPlan(omitMask)
+			info.omitUpsertSQL, info.omitUpsertCols = info.getUpsertPlan(omitMask)
+			info.omitUpdateSQL, info.omitUpdateCols = info.getUpdateRowPlan(omitMask)
 		}
 	}
 
@@ -334,6 +366,7 @@ func getAdHocTableInfo(typ reflect.Type) (*tableInfo, error) {
 		typ:             typ,
 		allCols:         cols,
 		colByName:       make(map[string]*colInfo, len(cols)),
+		colByLowerName:  make(map[string]*colInfo, len(cols)),
 		defaultCountSQL: `SELECT COUNT(*) FROM "` + tableName + `";`,
 	}
 	var retSb strings.Builder
@@ -345,6 +378,7 @@ func getAdHocTableInfo(typ reflect.Type) (*tableInfo, error) {
 		retSb.WriteString(col.name)
 		retSb.WriteString(`"`)
 		info.colByName[col.name] = col
+		info.colByLowerName[strings.ToLower(col.name)] = col
 		col.countSQL = `SELECT COUNT("` + col.name + `") FROM "` + tableName + `";`
 		col.deleteSQL = `DELETE FROM "` + tableName + `" WHERE "` + col.name + `" = ?;`
 		col.quotedName = `"` + col.name + `"`
@@ -356,6 +390,9 @@ func getAdHocTableInfo(typ reflect.Type) (*tableInfo, error) {
 		col.deleteReturningSelfSQL = `DELETE FROM "` + tableName + `" WHERE "` + col.name + `" = ? RETURNING "` + col.name + `";`
 	}
 	allMask := (uint64(1) << len(cols)) - 1
+	info.allMask = allMask
+	info.baseNonOmitMask = allMask
+	info.omitMask = allMask
 	info.defaultInsertSQL, info.defaultInsertCols = info.getInsertPlan(allMask)
 	info.defaultInsertReturningSQL, _ = info.getInsertReturningPlan(allMask)
 	adHocTableCache.Store(typ, info)
@@ -363,12 +400,12 @@ func getAdHocTableInfo(typ reflect.Type) (*tableInfo, error) {
 }
 
 func (t *tableInfo) getNonZeroColMask(p unsafe.Pointer) uint64 {
-	var mask uint64
-	for i, col := range t.allCols {
-		if !col.isOmitZero {
-			mask |= (uint64(1) << i)
-			continue
-		}
+	if len(t.omitZeroCols) == 0 {
+		return t.allMask
+	}
+	mask := t.baseNonOmitMask
+	for _, col := range t.omitZeroCols {
+		i := col.colIdx
 		fieldPtr := unsafe.Add(p, col.offset)
 		if col.isPtr {
 			if *(*unsafe.Pointer)(fieldPtr) != nil {
@@ -441,9 +478,11 @@ func (t *tableInfo) getNonZeroColMask(p unsafe.Pointer) uint64 {
 }
 
 func (t *tableInfo) getInsertPlan(mask uint64) (string, []*colInfo) {
-	allMask := (uint64(1) << len(t.allCols)) - 1
-	if mask == allMask && t.defaultInsertSQL != "" {
+	if mask == t.allMask && t.defaultInsertSQL != "" {
 		return t.defaultInsertSQL, t.defaultInsertCols
+	}
+	if mask == t.omitMask && t.omitInsertSQL != "" {
+		return t.omitInsertSQL, t.omitInsertCols
 	}
 
 	if p := t.insertPlans.Load(); p != nil {
@@ -512,9 +551,11 @@ func (t *tableInfo) buildInsertPlanSlow(mask uint64) (string, []*colInfo) {
 }
 
 func (t *tableInfo) getInsertReturningPlan(mask uint64) (string, []*colInfo) {
-	allMask := (uint64(1) << len(t.allCols)) - 1
-	if mask == allMask && t.defaultInsertReturningSQL != "" {
+	if mask == t.allMask && t.defaultInsertReturningSQL != "" {
 		return t.defaultInsertReturningSQL, t.defaultInsertCols
+	}
+	if mask == t.omitMask && t.omitInsertReturningSQL != "" {
+		return t.omitInsertReturningSQL, t.omitInsertCols
 	}
 
 	if p := t.insertReturningPlans.Load(); p != nil {
@@ -587,9 +628,11 @@ func (t *tableInfo) buildInsertReturningPlanSlow(mask uint64) (string, []*colInf
 }
 
 func (t *tableInfo) getUpsertPlan(mask uint64) (string, []*colInfo) {
-	allMask := (uint64(1) << len(t.allCols)) - 1
-	if mask == allMask && t.defaultUpsertSQL != "" {
+	if mask == t.allMask && t.defaultUpsertSQL != "" {
 		return t.defaultUpsertSQL, t.defaultUpsertCols
+	}
+	if mask == t.omitMask && t.omitUpsertSQL != "" {
+		return t.omitUpsertSQL, t.omitUpsertCols
 	}
 
 	if p := t.upsertPlans.Load(); p != nil {
@@ -691,9 +734,11 @@ func (t *tableInfo) buildUpsertPlanSlow(mask uint64) (string, []*colInfo) {
 }
 
 func (t *tableInfo) getUpdateRowPlan(mask uint64) (string, []*colInfo) {
-	allMask := (uint64(1) << len(t.allCols)) - 1
-	if mask == allMask && t.defaultUpdateSQL != "" {
+	if mask == t.allMask && t.defaultUpdateSQL != "" {
 		return t.defaultUpdateSQL, t.defaultUpdateCols
+	}
+	if mask == t.omitMask && t.omitUpdateSQL != "" {
+		return t.omitUpdateSQL, t.omitUpdateCols
 	}
 
 	if p := t.updateRowPlans.Load(); p != nil {
@@ -833,21 +878,34 @@ func (t *tableInfo) buildUpdateSQLSlow(b []byte) string {
 	return key
 }
 
+// findCol avoids map hashing on typical structs (<= 12 columns) by scanning contiguous allCols.
+func (t *tableInfo) findCol(name string) *colInfo {
+	if len(t.allCols) <= 12 {
+		for _, col := range t.allCols {
+			if col.name == name {
+				return col
+			}
+		}
+		return nil
+	}
+	return t.colByName[name]
+}
+
 func (t *tableInfo) getFastUpdateEqualSQL(numSets uint8, col0Name, col1Name, eqColName string) string {
-	c0, ok0 := t.colByName[col0Name]
-	if !ok0 {
+	c0 := t.findCol(col0Name)
+	if c0 == nil {
 		return ""
 	}
-	cEq, okEq := t.colByName[eqColName]
-	if !okEq {
+	cEq := t.findCol(eqColName)
+	if cEq == nil {
 		return ""
 	}
 	var key uint32
 	if numSets == 1 {
 		key = uint32(c0.colIdx) | (uint32(cEq.colIdx) << 16) | (1 << 24)
 	} else if numSets == 2 {
-		c1, ok1 := t.colByName[col1Name]
-		if !ok1 {
+		c1 := t.findCol(col1Name)
+		if c1 == nil {
 			return ""
 		}
 		key = uint32(c0.colIdx) | (uint32(c1.colIdx) << 8) | (uint32(cEq.colIdx) << 16) | (2 << 24)
@@ -903,20 +961,20 @@ func (t *tableInfo) buildFastUpdateEqualSlow(key uint32, col0Name, col1Name, eqC
 }
 
 func (t *tableInfo) getFastUpdateReturningEqualSQL(numSets uint8, col0Name, col1Name, eqColName string) string {
-	c0, ok0 := t.colByName[col0Name]
-	if !ok0 {
+	c0 := t.findCol(col0Name)
+	if c0 == nil {
 		return ""
 	}
-	cEq, okEq := t.colByName[eqColName]
-	if !okEq {
+	cEq := t.findCol(eqColName)
+	if cEq == nil {
 		return ""
 	}
 	var key uint32
 	if numSets == 1 {
 		key = uint32(c0.colIdx) | (uint32(cEq.colIdx) << 16) | (1 << 24)
 	} else if numSets == 2 {
-		c1, ok1 := t.colByName[col1Name]
-		if !ok1 {
+		c1 := t.findCol(col1Name)
+		if c1 == nil {
 			return ""
 		}
 		key = uint32(c0.colIdx) | (uint32(c1.colIdx) << 8) | (uint32(cEq.colIdx) << 16) | (2 << 24)
@@ -1005,133 +1063,233 @@ func (t *tableInfo) buildFastDeleteReturningSlow(key uint32, whereColName, retCo
 	return sql
 }
 
-func (col *colInfo) extractValue(base unsafe.Pointer) (any, bool, error) {
+func (t *tableInfo) buildRawColMap(cols []string) []*colInfo {
+	colMap := make([]*colInfo, len(cols))
+	for i, colName := range cols {
+		if col, ok := t.colByName[colName]; ok {
+			colMap[i] = col
+		} else if col, ok := t.colByLowerName[strings.ToLower(colName)]; ok {
+			colMap[i] = col
+		}
+	}
+	return colMap
+}
+
+func (t *tableInfo) getRawColMap(sql string, cols []string, cache bool) []*colInfo {
+	if !cache {
+		return t.buildRawColMap(cols)
+	}
+	colsPtr := unsafe.SliceData(cols)
+	colsLen := len(cols)
+	if p := t.rawColMaps.Load(); p != nil {
+		if entry, ok := (*p)[sql]; ok && entry.colsPtr == colsPtr && entry.colsLen == colsLen {
+			return entry.colMap
+		}
+	}
+	return t.buildRawColMapSlow(sql, cols, colsPtr, colsLen)
+}
+
+//go:noinline
+func (t *tableInfo) buildRawColMapSlow(sql string, cols []string, colsPtr *string, colsLen int) []*colInfo {
+	colMap := t.buildRawColMap(cols)
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	p := t.rawColMaps.Load()
+	var current map[string]*rawColMapEntry
+	if p != nil {
+		current = *p
+		if entry, ok := current[sql]; ok && entry.colsPtr == colsPtr && entry.colsLen == colsLen {
+			return entry.colMap
+		}
+	}
+	newMap := make(map[string]*rawColMapEntry, len(current)+1)
+	for k, v := range current {
+		newMap[k] = v
+	}
+	newMap[sql] = &rawColMapEntry{
+		colsPtr: colsPtr,
+		colsLen: colsLen,
+		colMap:  colMap,
+	}
+	t.rawColMaps.Store(&newMap)
+	return colMap
+}
+
+func (col *colInfo) extractValue(base unsafe.Pointer) (any, error) {
 	fieldPtr := unsafe.Add(base, col.offset)
 
 	if col.isPtr {
 		ptr := *(*unsafe.Pointer)(fieldPtr)
 		if ptr == nil {
-			return nil, false, nil
+			return nil, nil
 		}
 		if col.isEncoder {
 			enc := reflect.NewAt(col.typ, fieldPtr).Elem().Interface().(FieldEncoder)
 			v, err := enc.EncodeDema()
-			return v, true, err
+			if err != nil {
+				return nil, err
+			}
+			return encodeDriverValue(v), nil
+		}
+		if col.isRuneSlice {
+			return string(*(*[]rune)(ptr)), nil
 		}
 		switch col.elemKind {
 		case reflect.String:
-			return *(*string)(ptr), true, nil
+			return *(*string)(ptr), nil
 		case reflect.Int:
-			return int64(*(*int)(ptr)), true, nil
+			v := *(*int)(ptr)
+			if uint(v) < 256 {
+				return boxedInt64s[v], nil
+			}
+			return int64(v), nil
 		case reflect.Int64:
-			return *(*int64)(ptr), true, nil
+			v := *(*int64)(ptr)
+			if uint64(v) < 256 {
+				return boxedInt64s[v], nil
+			}
+			return v, nil
 		case reflect.Int32:
-			return int64(*(*int32)(ptr)), true, nil
+			v := *(*int32)(ptr)
+			if uint32(v) < 256 {
+				return boxedInt64s[v], nil
+			}
+			return int64(v), nil
 		case reflect.Int16:
-			return int64(*(*int16)(ptr)), true, nil
+			v := *(*int16)(ptr)
+			if uint16(v) < 256 {
+				return boxedInt64s[v], nil
+			}
+			return int64(v), nil
 		case reflect.Int8:
-			return int64(*(*int8)(ptr)), true, nil
+			v := *(*int8)(ptr)
+			if v >= 0 {
+				return boxedInt64s[v], nil
+			}
+			return int64(v), nil
 		case reflect.Uint:
-			return int64(*(*uint)(ptr)), true, nil
+			v := *(*uint)(ptr)
+			if v < 256 {
+				return boxedInt64s[v], nil
+			}
+			return int64(v), nil
 		case reflect.Uint64:
-			return int64(*(*uint64)(ptr)), true, nil
+			v := *(*uint64)(ptr)
+			if v < 256 {
+				return boxedInt64s[v], nil
+			}
+			return int64(v), nil
 		case reflect.Uint32:
-			return int64(*(*uint32)(ptr)), true, nil
+			v := *(*uint32)(ptr)
+			if v < 256 {
+				return boxedInt64s[v], nil
+			}
+			return int64(v), nil
 		case reflect.Uint16:
-			return int64(*(*uint16)(ptr)), true, nil
+			v := *(*uint16)(ptr)
+			if v < 256 {
+				return boxedInt64s[v], nil
+			}
+			return int64(v), nil
 		case reflect.Uint8:
-			return int64(*(*uint8)(ptr)), true, nil
+			return boxedInt64s[*(*uint8)(ptr)], nil
 		case reflect.Bool:
-			return *(*bool)(ptr), true, nil
+			if *(*bool)(ptr) {
+				return boxedTrue, nil
+			}
+			return boxedFalse, nil
 		case reflect.Float64:
-			return *(*float64)(ptr), true, nil
+			return *(*float64)(ptr), nil
 		case reflect.Float32:
-			return float64(*(*float32)(ptr)), true, nil
+			return float64(*(*float32)(ptr)), nil
 		default:
-			return reflect.NewAt(col.typ, fieldPtr).Elem().Interface(), true, nil
+			return encodeDriverValue(reflect.NewAt(col.typ, fieldPtr).Elem().Interface()), nil
 		}
 	}
 
 	if col.isEncoder {
 		enc := reflect.NewAt(col.typ, fieldPtr).Interface().(FieldEncoder)
 		v, err := enc.EncodeDema()
-		return v, true, err
+		if err != nil {
+			return nil, err
+		}
+		return encodeDriverValue(v), nil
 	}
 
 	if col.isRuneSlice {
-		return string(*(*[]rune)(fieldPtr)), true, nil
+		return string(*(*[]rune)(fieldPtr)), nil
 	}
 
 	switch col.kind {
 	case reflect.Int:
 		v := *(*int)(fieldPtr)
 		if uint(v) < 256 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return int64(v), true, nil
+		return int64(v), nil
 	case reflect.Int64:
 		v := *(*int64)(fieldPtr)
 		if uint64(v) < 256 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return v, true, nil
+		return v, nil
 	case reflect.Int32:
 		v := *(*int32)(fieldPtr)
 		if uint32(v) < 256 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return int64(v), true, nil
+		return int64(v), nil
 	case reflect.Int16:
 		v := *(*int16)(fieldPtr)
 		if uint16(v) < 256 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return int64(v), true, nil
+		return int64(v), nil
 	case reflect.Int8:
 		v := *(*int8)(fieldPtr)
 		if v >= 0 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return int64(v), true, nil
+		return int64(v), nil
 	case reflect.Uint:
 		v := *(*uint)(fieldPtr)
 		if v < 256 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return int64(v), true, nil
+		return int64(v), nil
 	case reflect.Uint64:
 		v := *(*uint64)(fieldPtr)
 		if v < 256 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return int64(v), true, nil
+		return int64(v), nil
 	case reflect.Uint32:
 		v := *(*uint32)(fieldPtr)
 		if v < 256 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return int64(v), true, nil
+		return int64(v), nil
 	case reflect.Uint16:
 		v := *(*uint16)(fieldPtr)
 		if v < 256 {
-			return boxedInt64s[v], true, nil
+			return boxedInt64s[v], nil
 		}
-		return int64(v), true, nil
+		return int64(v), nil
 	case reflect.Uint8:
 		v := *(*uint8)(fieldPtr)
-		return boxedInt64s[v], true, nil
+		return boxedInt64s[v], nil
 	case reflect.Bool:
 		if *(*bool)(fieldPtr) {
-			return boxedTrue, true, nil
+			return boxedTrue, nil
 		}
-		return boxedFalse, true, nil
+		return boxedFalse, nil
 	case reflect.Float64:
-		return *(*float64)(fieldPtr), true, nil
+		return *(*float64)(fieldPtr), nil
 	case reflect.Float32:
-		return float64(*(*float32)(fieldPtr)), true, nil
+		return float64(*(*float32)(fieldPtr)), nil
 	case reflect.String:
-		return *(*string)(fieldPtr), true, nil
+		return *(*string)(fieldPtr), nil
 	default:
-		return reflect.NewAt(col.typ, fieldPtr).Elem().Interface(), true, nil
+		return encodeDriverValue(reflect.NewAt(col.typ, fieldPtr).Elem().Interface()), nil
 	}
 }

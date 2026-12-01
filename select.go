@@ -2,12 +2,12 @@ package dema
 
 import (
 	"context"
+	"database/sql/driver"
+	"io"
 	"reflect"
 	"unsafe"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 type orderClause struct {
@@ -19,7 +19,6 @@ type SelectBuilder[T any] struct {
 	cond        Condition
 	table       *tableInfo
 	db          *DB
-	conn        *sqlite.Conn
 	order0      orderClause
 	order1      orderClause
 	extraOrders []orderClause
@@ -87,35 +86,31 @@ func (b SelectBuilder[T]) Page(current, size int) SelectBuilder[T] {
 	return b
 }
 
-func (b SelectBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.ExecOptions) string {
+func (b SelectBuilder[T]) buildSQL(table *tableInfo, args []driver.NamedValue) (string, []driver.NamedValue) {
 	if b.cond == nil && b.numOrders == 0 && !b.hasLim && !b.hasOff {
-		return table.defaultSelectSQL
+		return table.defaultSelectSQL, args
 	}
 
-	if b.numOrders == 0 && !b.hasOff {
+	if b.cond != nil && b.numOrders == 0 && !b.hasOff {
 		if eq, ok := b.cond.(fastEqualCondition); ok {
-			if col, ok := table.colByName[eq.equalCol()]; ok {
+			if col := table.findCol(eq.equalCol()); col != nil {
 				if b.hasLim && b.limit == 1 {
-					opts.Args = append(opts.Args, eq.equalArg())
-					return col.equalLimit1SQL
+					return col.equalLimit1SQL, appendNamedArg(args, eq.equalArg())
 				}
 				if !b.hasLim {
-					opts.Args = append(opts.Args, eq.equalArg())
-					return col.equalSQL
+					return col.equalSQL, appendNamedArg(args, eq.equalArg())
 				}
 			}
 		}
 	}
 
 	qb := getQueryBuffer()
-	defer putQueryBuffer(qb)
-
 	qb.WriteString(table.defaultSelectSQL)
 
 	if b.cond != nil {
 		qb.WriteString(" WHERE ")
 		b.cond.writeSQL(qb)
-		opts.Args = b.cond.appendArgs(opts.Args)
+		args = b.cond.appendArgs(args)
 	}
 
 	if b.numOrders > 0 {
@@ -149,7 +144,9 @@ func (b SelectBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.ExecOptions) 
 		qb.WriteInt(b.offset)
 	}
 
-	return table.getSelectSQL(qb.buf)
+	querySQL := table.getSelectSQL(qb.buf)
+	putQueryBuffer(qb)
+	return querySQL, args
 }
 
 func (b SelectBuilder[T]) Run(ctx context.Context, cache bool) ([]T, error) {
@@ -169,69 +166,113 @@ func (b SelectBuilder[T]) Run(ctx context.Context, cache bool) ([]T, error) {
 		}
 	}
 
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
-
-	querySQL := b.buildSQL(table, opts)
+	scratch := getExecScratch()
+	querySQL, args := b.buildSQL(table, scratch.args)
+	scratch.args = args
 
 	conn, err := b.db.pool.Take(ctx)
 	if err != nil {
-		putExecOptions(opts)
+		putExecScratch(scratch)
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "SELECT").
 			Include("dema_expected", "connection from pool")
 	}
 
-	if b.hasLim && b.limit == 1 && !isPtrModel {
-		results := make([]T, 1)
-		rowPtr := unsafe.Pointer(&results[0])
-		initialArgsLen := len(opts.Args)
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-			opts.Args = append(opts.Args, nil)
-			return table.scanRowDirectPtr(stmt, rowPtr)
-		}
+	results, err := executeSelectSQL[T](ctx, conn, table, isPtrModel, cache, b.hasLim, b.limit, querySQL, scratch)
+	putExecScratch(scratch)
+	b.db.pool.Put(conn)
+	return results, err
+}
 
-		var err error
-		if cache {
-			err = sqlitex.Execute(conn, querySQL, opts)
-		} else {
-			err = sqlitex.ExecuteTransient(conn, querySQL, opts)
-		}
-		found := len(opts.Args) > initialArgsLen
-		putExecOptions(opts)
-		b.db.pool.Put(conn)
+func executeSelectSQL[T any](ctx context.Context, conn *pooledConn, table *tableInfo, isPtrModel bool, cache bool, hasLim bool, limit int, querySQL string, scratch *execScratch) ([]T, error) {
+	rows, err := conn.queryRows(ctx, querySQL, cache, scratch.args)
+	if err != nil {
+		return nil, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", "SELECT").
+			Include("dema_expected", "successful execution")
+	}
 
+	dest := scratch.ensureDest(len(table.allCols))
+
+	if hasLim && limit == 1 && !isPtrModel {
+		err = rows.Next(dest)
+		if err == io.EOF {
+			if closeErr := rows.Close(); closeErr != nil {
+				return nil, lumo.WrapError(closeErr).
+					Include("dema_table", table.name).
+					Include("dema_operation", "SELECT").
+					Include("dema_expected", "successful execution")
+			}
+			return nil, nil
+		}
 		if err != nil {
+			_ = rows.Close()
 			return nil, lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", "SELECT").
 				Include("dema_expected", "successful execution")
 		}
 
-		if !found {
-			return results[:0], nil
+		results := make([]T, 1)
+		scanErr := table.scanRowDirectVals(dest, unsafe.Pointer(&results[0]))
+		closeErr := rows.Close()
+		if scanErr != nil {
+			return nil, lumo.WrapError(scanErr).
+				Include("dema_table", table.name).
+				Include("dema_operation", "SELECT").
+				Include("dema_expected", "successful execution")
+		}
+		if closeErr != nil {
+			return nil, lumo.WrapError(closeErr).
+				Include("dema_table", table.name).
+				Include("dema_operation", "SELECT").
+				Include("dema_expected", "successful execution")
 		}
 		return results, nil
 	}
 
+	err = rows.Next(dest)
+	if err == io.EOF {
+		if closeErr := rows.Close(); closeErr != nil {
+			return nil, lumo.WrapError(closeErr).
+				Include("dema_table", table.name).
+				Include("dema_operation", "SELECT").
+				Include("dema_expected", "successful execution")
+		}
+		return nil, nil
+	}
+	if err != nil {
+		_ = rows.Close()
+		return nil, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", "SELECT").
+			Include("dema_expected", "successful execution")
+	}
+
 	capHint := 16
-	if b.hasLim && b.limit > 0 {
-		capHint = b.limit
+	if hasLim && limit > 0 {
+		if limit < 256 {
+			capHint = limit
+		} else {
+			capHint = 256
+		}
 	}
 	results := make([]T, 0, capHint)
 
-	if isPtrModel {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
+	for {
+		if isPtrModel {
 			elem := reflect.New(table.typ)
-			if err := table.scanRowDirectPtr(stmt, elem.UnsafePointer()); err != nil {
-				return err
+			if err := table.scanRowDirectVals(dest, elem.UnsafePointer()); err != nil {
+				_ = rows.Close()
+				return nil, lumo.WrapError(err).
+					Include("dema_table", table.name).
+					Include("dema_operation", "SELECT").
+					Include("dema_expected", "successful execution")
 			}
 			results = append(results, elem.Interface().(T))
-			return nil
-		}
-	} else {
-		opts.ResultFunc = func(stmt *sqlite.Stmt) error {
+		} else {
 			idx := len(results)
 			if idx == cap(results) {
 				newCap := cap(results) * 2
@@ -243,29 +284,33 @@ func (b SelectBuilder[T]) Run(ctx context.Context, cache bool) ([]T, error) {
 				results = newRes
 			}
 			results = results[:idx+1]
-			rowPtr := unsafe.Pointer(&results[idx])
-			if err := table.scanRowDirectPtr(stmt, rowPtr); err != nil {
-				results = results[:idx]
-				return err
+			if err := table.scanRowDirectVals(dest, unsafe.Pointer(&results[idx])); err != nil {
+				_ = rows.Close()
+				return nil, lumo.WrapError(err).
+					Include("dema_table", table.name).
+					Include("dema_operation", "SELECT").
+					Include("dema_expected", "successful execution")
 			}
-			return nil
+		}
+
+		err = rows.Next(dest)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			_ = rows.Close()
+			return nil, lumo.WrapError(err).
+				Include("dema_table", table.name).
+				Include("dema_operation", "SELECT").
+				Include("dema_expected", "successful execution")
 		}
 	}
 
-	if cache {
-		err = sqlitex.Execute(conn, querySQL, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, querySQL, opts)
-	}
-	putExecOptions(opts)
-	b.db.pool.Put(conn)
-
-	if err != nil {
+	if err := rows.Close(); err != nil {
 		return nil, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "SELECT").
 			Include("dema_expected", "successful execution")
 	}
-
 	return results, nil
 }

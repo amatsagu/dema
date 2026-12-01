@@ -2,17 +2,19 @@ package dema
 
 import (
 	"context"
+	"io"
 	"reflect"
-	"strings"
 	"unsafe"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 // Executes a raw SQL query and scans results into a slice of model struct T or primitive type T.
 func (db *DB) RawQuery[T any](ctx context.Context, sql string, cache bool, args ...any) ([]T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	typ, _ := getModelType[T]()
 	if isScalarType(typ) {
 		conn, err := db.pool.Take(ctx)
@@ -22,9 +24,9 @@ func (db *DB) RawQuery[T any](ctx context.Context, sql string, cache bool, args 
 				Include("dema_operation", "RAW_QUERY").
 				Include("dema_expected", "connection from pool")
 		}
-		defer db.pool.Put(conn)
-
-		return executeRawQueryScalar[T](conn, sql, cache, args...)
+		res, err := executeRawQueryScalar[T](ctx, conn, sql, cache, args...)
+		db.pool.Put(conn)
+		return res, err
 	}
 
 	table, err := db.getTableInfo(typ)
@@ -39,38 +41,92 @@ func (db *DB) RawQuery[T any](ctx context.Context, sql string, cache bool, args 
 			Include("dema_operation", "RAW_QUERY").
 			Include("dema_expected", "connection from pool")
 	}
-	defer db.pool.Put(conn)
-
-	return executeRawQuery[T](conn, table, sql, cache, args...)
+	res, err := executeRawQuery[T](ctx, conn, table, sql, cache, args...)
+	db.pool.Put(conn)
+	return res, err
 }
 
-func executeRawQueryScalar[T any](conn *sqlite.Conn, sql string, cache bool, args ...any) ([]T, error) {
-	opts := getExecOptions()
-	defer putExecOptions(opts)
-	opts.Args = opts.Args[:0]
+func executeRawQueryScalar[T any](ctx context.Context, conn *pooledConn, sql string, cache bool, args ...any) ([]T, error) {
+	scratch := getExecScratch()
 	for _, arg := range args {
-		opts.Args = append(opts.Args, encodeValue(arg))
+		scratch.args = appendNamedArg(scratch.args, encodeDriverValue(arg))
+	}
+
+	rows, err := conn.queryRows(ctx, sql, cache, scratch.args)
+	if err != nil {
+		putExecScratch(scratch)
+		return nil, lumo.WrapError(err).
+			Include("dema_table", "").
+			Include("dema_operation", "RAW_QUERY").
+			Include("dema_expected", "successful execution")
+	}
+
+	cols := rows.Columns()
+	if len(cols) == 0 {
+		closeErr := rows.Close()
+		putExecScratch(scratch)
+		if closeErr != nil {
+			return nil, lumo.WrapError(closeErr).
+				Include("dema_table", "").
+				Include("dema_operation", "RAW_QUERY").
+				Include("dema_expected", "successful execution")
+		}
+		return nil, nil
+	}
+
+	dest := scratch.ensureDest(len(cols))
+	err = rows.Next(dest)
+	if err == io.EOF {
+		closeErr := rows.Close()
+		putExecScratch(scratch)
+		if closeErr != nil {
+			return nil, lumo.WrapError(closeErr).
+				Include("dema_table", "").
+				Include("dema_operation", "RAW_QUERY").
+				Include("dema_expected", "successful execution")
+		}
+		return nil, nil
+	}
+	if err != nil {
+		_ = rows.Close()
+		putExecScratch(scratch)
+		return nil, lumo.WrapError(err).
+			Include("dema_table", "").
+			Include("dema_operation", "RAW_QUERY").
+			Include("dema_expected", "successful execution")
 	}
 
 	results := make([]T, 0, 16)
-	opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-		val, err := scanScalar[T](stmt, 0)
-		if err != nil {
-			return err
+	for {
+		val, scanErr := scanScalar[T](dest[0])
+		if scanErr != nil {
+			_ = rows.Close()
+			putExecScratch(scratch)
+			return nil, lumo.WrapError(scanErr).
+				Include("dema_table", "").
+				Include("dema_operation", "RAW_QUERY").
+				Include("dema_expected", "successful execution")
 		}
 		results = append(results, val)
-		return nil
+
+		err = rows.Next(dest)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			_ = rows.Close()
+			putExecScratch(scratch)
+			return nil, lumo.WrapError(err).
+				Include("dema_table", "").
+				Include("dema_operation", "RAW_QUERY").
+				Include("dema_expected", "successful execution")
+		}
 	}
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, sql, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, sql, opts)
-	}
-
-	if err != nil {
-		return nil, lumo.WrapError(err).
+	closeErr := rows.Close()
+	putExecScratch(scratch)
+	if closeErr != nil {
+		return nil, lumo.WrapError(closeErr).
 			Include("dema_table", "").
 			Include("dema_operation", "RAW_QUERY").
 			Include("dema_expected", "successful execution")
@@ -78,62 +134,113 @@ func executeRawQueryScalar[T any](conn *sqlite.Conn, sql string, cache bool, arg
 	return results, nil
 }
 
-func executeRawQuery[T any](conn *sqlite.Conn, table *tableInfo, sql string, cache bool, args ...any) ([]T, error) {
-	opts := getExecOptions()
-	defer putExecOptions(opts)
-	opts.Args = opts.Args[:0]
+func executeRawQuery[T any](ctx context.Context, conn *pooledConn, table *tableInfo, sql string, cache bool, args ...any) ([]T, error) {
+	scratch := getExecScratch()
 	for _, arg := range args {
-		opts.Args = append(opts.Args, encodeValue(arg))
+		scratch.args = appendNamedArg(scratch.args, encodeDriverValue(arg))
 	}
 
-	results := make([]T, 0, 16)
-	var colMap []*colInfo
-	var mapInited bool
+	rows, err := conn.queryRows(ctx, sql, cache, scratch.args)
+	if err != nil {
+		putExecScratch(scratch)
+		return nil, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", "RAW_QUERY").
+			Include("dema_expected", "successful execution")
+	}
+
+	cols := rows.Columns()
+	if len(cols) == 0 {
+		closeErr := rows.Close()
+		putExecScratch(scratch)
+		if closeErr != nil {
+			return nil, lumo.WrapError(closeErr).
+				Include("dema_table", table.name).
+				Include("dema_operation", "RAW_QUERY").
+				Include("dema_expected", "successful execution")
+		}
+		return nil, nil
+	}
+
+	colMap := table.getRawColMap(sql, cols, cache)
+	dest := scratch.ensureDest(len(cols))
+
+	err = rows.Next(dest)
+	if err == io.EOF {
+		closeErr := rows.Close()
+		putExecScratch(scratch)
+		if closeErr != nil {
+			return nil, lumo.WrapError(closeErr).
+				Include("dema_table", table.name).
+				Include("dema_operation", "RAW_QUERY").
+				Include("dema_expected", "successful execution")
+		}
+		return nil, nil
+	}
+	if err != nil {
+		_ = rows.Close()
+		putExecScratch(scratch)
+		return nil, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", "RAW_QUERY").
+			Include("dema_expected", "successful execution")
+	}
 
 	_, isPtrModel := getModelType[T]()
+	results := make([]T, 0, 16)
 
-	opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-		if !mapInited {
-			colCount := stmt.ColumnCount()
-			colMap = make([]*colInfo, colCount)
-			for i := 0; i < colCount; i++ {
-				colName := stmt.ColumnName(i)
-				if col, ok := table.colByName[colName]; ok {
-					colMap[i] = col
-				} else if col, ok := table.colByName[strings.ToLower(colName)]; ok {
-					colMap[i] = col
-				}
-			}
-			mapInited = true
-		}
-
-		var row T
-		p := unsafe.Pointer(&row)
+	for {
 		if isPtrModel {
 			elem := reflect.New(table.typ)
-			p = elem.UnsafePointer()
-			if err := table.scanRowMappedPtr(stmt, colMap, p); err != nil {
-				return err
+			if err := table.scanRowMappedVals(dest, colMap, elem.UnsafePointer()); err != nil {
+				_ = rows.Close()
+				putExecScratch(scratch)
+				return nil, lumo.WrapError(err).
+					Include("dema_table", table.name).
+					Include("dema_operation", "RAW_QUERY").
+					Include("dema_expected", "successful execution")
 			}
 			results = append(results, elem.Interface().(T))
-			return nil
+		} else {
+			idx := len(results)
+			if idx == cap(results) {
+				newCap := cap(results) * 2
+				if newCap == 0 {
+					newCap = 4
+				}
+				newRes := make([]T, len(results), newCap)
+				copy(newRes, results)
+				results = newRes
+			}
+			results = results[:idx+1]
+			if err := table.scanRowMappedVals(dest, colMap, unsafe.Pointer(&results[idx])); err != nil {
+				_ = rows.Close()
+				putExecScratch(scratch)
+				return nil, lumo.WrapError(err).
+					Include("dema_table", table.name).
+					Include("dema_operation", "RAW_QUERY").
+					Include("dema_expected", "successful execution")
+			}
 		}
-		if err := table.scanRowMappedPtr(stmt, colMap, p); err != nil {
-			return err
+
+		err = rows.Next(dest)
+		if err == io.EOF {
+			break
 		}
-		results = append(results, row)
-		return nil
+		if err != nil {
+			_ = rows.Close()
+			putExecScratch(scratch)
+			return nil, lumo.WrapError(err).
+				Include("dema_table", table.name).
+				Include("dema_operation", "RAW_QUERY").
+				Include("dema_expected", "successful execution")
+		}
 	}
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, sql, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, sql, opts)
-	}
-
-	if err != nil {
-		return nil, lumo.WrapError(err).
+	closeErr := rows.Close()
+	putExecScratch(scratch)
+	if closeErr != nil {
+		return nil, lumo.WrapError(closeErr).
 			Include("dema_table", table.name).
 			Include("dema_operation", "RAW_QUERY").
 			Include("dema_expected", "successful execution")
@@ -143,6 +250,10 @@ func executeRawQuery[T any](conn *sqlite.Conn, table *tableInfo, sql string, cac
 
 // Executes a raw SQL statement without result scanning.
 func (db *DB) RawExecute(ctx context.Context, sql string, cache bool, args ...any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	conn, err := db.pool.Take(ctx)
 	if err != nil {
 		return lumo.WrapError(err).
@@ -150,25 +261,20 @@ func (db *DB) RawExecute(ctx context.Context, sql string, cache bool, args ...an
 			Include("dema_operation", "RAW_EXECUTE").
 			Include("dema_expected", "connection from pool")
 	}
-	defer db.pool.Put(conn)
 
-	return executeRawExecute(conn, sql, cache, args...)
+	err = executeRawExecute(ctx, conn, sql, cache, args...)
+	db.pool.Put(conn)
+	return err
 }
 
-func executeRawExecute(conn *sqlite.Conn, sql string, cache bool, args ...any) error {
-	opts := getExecOptions()
-	defer putExecOptions(opts)
-	opts.Args = opts.Args[:0]
+func executeRawExecute(ctx context.Context, conn *pooledConn, sql string, cache bool, args ...any) error {
+	scratch := getExecScratch()
 	for _, arg := range args {
-		opts.Args = append(opts.Args, encodeValue(arg))
+		scratch.args = appendNamedArg(scratch.args, encodeDriverValue(arg))
 	}
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, sql, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, sql, opts)
-	}
+	err := conn.execRaw(ctx, sql, cache, scratch.args)
+	putExecScratch(scratch)
 
 	if err != nil {
 		return lumo.WrapError(err).

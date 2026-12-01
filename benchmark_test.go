@@ -2,16 +2,17 @@ package dema
 
 import (
 	"context"
+	"database/sql/driver"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
 
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/mattn/go-sqlite3"
 )
 
-func setupBenchDBWithPath(b *testing.B, path string) (*DB, *sqlitex.Pool) {
+func setupBenchDBWithPath(b *testing.B, path string) (*DB, *connPool) {
 	b.Helper()
 
 	seedBytes, err := os.ReadFile("seed.sql")
@@ -30,18 +31,18 @@ func setupBenchDBWithPath(b *testing.B, path string) (*DB, *sqlitex.Pool) {
 	}
 	defer db.pool.Put(conn)
 
-	_ = sqlitex.ExecuteTransient(conn, "BEGIN;", nil)
+	_, _ = conn.raw.Exec("BEGIN;", nil)
 	queries := strings.Split(string(seedBytes), ";")
 	for _, q := range queries {
 		q = strings.TrimSpace(q)
 		if q == "" || strings.HasPrefix(q, "--") {
 			continue
 		}
-		if err := sqlitex.ExecuteTransient(conn, q+";", nil); err != nil {
+		if _, err := conn.raw.Exec(q+";", nil); err != nil {
 			b.Fatalf("failed executing seed query: %v", err)
 		}
 	}
-	_ = sqlitex.ExecuteTransient(conn, "COMMIT;", nil)
+	_, _ = conn.raw.Exec("COMMIT;", nil)
 
 	db.Table[User]("users", nil, nil, nil)
 	db.Table[Product]("products", nil, nil, nil)
@@ -50,16 +51,51 @@ func setupBenchDBWithPath(b *testing.B, path string) (*DB, *sqlitex.Pool) {
 	return db, db.pool
 }
 
-func setupBenchDB(b *testing.B) (*DB, *sqlitex.Pool) {
+func setupBenchDB(b *testing.B) (*DB, *connPool) {
 	b.Helper()
 	return setupBenchDBWithPath(b, ":memory:")
 }
 
+func scanRawBenchUser(dest []driver.Value, u *User) {
+	if dest[0] != nil {
+		bio := dest[0].(string)
+		u.Bio = &bio
+	} else {
+		u.Bio = nil
+	}
+	u.Name = dest[1].(string)
+	u.Age = int(dest[2].(int64))
+	u.Score = dest[3].(float64)
+	u.ID = uint32(dest[4].(int64))
+	u.Active = dest[5].(int64) != 0
+}
+
+func rawExecStmt(ctx context.Context, conn *pooledConn, sql string, cache bool, args []driver.NamedValue) error {
+	var rows driver.Rows
+	var err error
+	if cache {
+		var stmt *sqlite3.SQLiteStmt
+		stmt, err = conn.getOrPrepare(ctx, sql)
+		if err != nil {
+			return err
+		}
+		rows, err = stmt.QueryContext(ctx, args)
+	} else {
+		rows, err = conn.raw.QueryContext(ctx, sql, args)
+	}
+	if err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
 // --- SelectByID Runners ---
 
-func runSelectByID_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runSelectByID_Cached_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = "SELECT bio, surname, age, score, id, active FROM users WHERE id = ? LIMIT 1;"
+	dest := make([]driver.Value, 6)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -68,24 +104,25 @@ func runSelectByID_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		var u User
-		opts := &sqlitex.ExecOptions{
-			Args: []any{int64(1)},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				if !stmt.ColumnIsNull(0) {
-					bio := stmt.ColumnText(0)
-					u.Bio = &bio
-				}
-				u.Name = stmt.ColumnText(1)
-				u.Age = int(stmt.ColumnInt64(2))
-				u.Score = stmt.ColumnFloat(3)
-				u.ID = uint32(stmt.ColumnInt64(4))
-				u.Active = stmt.ColumnBool(5)
-				return nil
-			},
+		stmt, err := conn.getOrPrepare(ctx, q)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
-
-		if err := sqlitex.Execute(conn, "SELECT bio, surname, age, score, id, active FROM users WHERE id = ? LIMIT 1;", opts); err != nil {
+		rows, err := stmt.QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: int64(1)}})
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		var u User
+		if err := rows.Next(dest); err == nil {
+			scanRawBenchUser(dest, &u)
+		} else if err != io.EOF {
+			_ = rows.Close()
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -112,9 +149,11 @@ func runSelectByID_Cached_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runSelectByID_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runSelectByID_Transient_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = "SELECT bio, surname, age, score, id, active FROM users WHERE id = ? LIMIT 1;"
+	dest := make([]driver.Value, 6)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -123,24 +162,20 @@ func runSelectByID_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		var u User
-		opts := &sqlitex.ExecOptions{
-			Args: []any{int64(1)},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				if !stmt.ColumnIsNull(0) {
-					bio := stmt.ColumnText(0)
-					u.Bio = &bio
-				}
-				u.Name = stmt.ColumnText(1)
-				u.Age = int(stmt.ColumnInt64(2))
-				u.Score = stmt.ColumnFloat(3)
-				u.ID = uint32(stmt.ColumnInt64(4))
-				u.Active = stmt.ColumnBool(5)
-				return nil
-			},
+		rows, err := conn.raw.QueryContext(ctx, q, []driver.NamedValue{{Ordinal: 1, Value: int64(1)}})
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
-
-		if err := sqlitex.ExecuteTransient(conn, "SELECT bio, surname, age, score, id, active FROM users WHERE id = ? LIMIT 1;", opts); err != nil {
+		var u User
+		if err := rows.Next(dest); err == nil {
+			scanRawBenchUser(dest, &u)
+		} else if err != io.EOF {
+			_ = rows.Close()
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -169,9 +204,11 @@ func runSelectByID_Transient_Dema(b *testing.B, db *DB) {
 
 // --- SelectFilter Runners ---
 
-func runSelectFilter_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runSelectFilter_Cached_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = "SELECT bio, surname, age, score, id, active FROM users WHERE age BETWEEN ? AND ? ORDER BY age ASC LIMIT 10;"
+	dest := make([]driver.Value, 6)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -180,26 +217,33 @@ func runSelectFilter_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		results := make([]User, 0, 10)
-		opts := &sqlitex.ExecOptions{
-			Args: []any{int64(25), int64(35)},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				var u User
-				if !stmt.ColumnIsNull(0) {
-					bio := stmt.ColumnText(0)
-					u.Bio = &bio
-				}
-				u.Name = stmt.ColumnText(1)
-				u.Age = int(stmt.ColumnInt64(2))
-				u.Score = stmt.ColumnFloat(3)
-				u.ID = uint32(stmt.ColumnInt64(4))
-				u.Active = stmt.ColumnBool(5)
-				results = append(results, u)
-				return nil
-			},
+		stmt, err := conn.getOrPrepare(ctx, q)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		rows, err := stmt.QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: int64(25)}, {Ordinal: 2, Value: int64(35)}})
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
 
-		if err := sqlitex.Execute(conn, "SELECT bio, surname, age, score, id, active FROM users WHERE age BETWEEN ? AND ? ORDER BY age ASC LIMIT 10;", opts); err != nil {
+		results := make([]User, 0, 10)
+		for {
+			err := rows.Next(dest)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				_ = rows.Close()
+				pool.Put(conn)
+				b.Fatal(err)
+			}
+			var u User
+			scanRawBenchUser(dest, &u)
+			results = append(results, u)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -227,9 +271,11 @@ func runSelectFilter_Cached_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runSelectFilter_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runSelectFilter_Transient_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = "SELECT bio, surname, age, score, id, active FROM users WHERE age BETWEEN ? AND ? ORDER BY age ASC LIMIT 10;"
+	dest := make([]driver.Value, 6)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -238,26 +284,28 @@ func runSelectFilter_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		results := make([]User, 0, 10)
-		opts := &sqlitex.ExecOptions{
-			Args: []any{int64(25), int64(35)},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				var u User
-				if !stmt.ColumnIsNull(0) {
-					bio := stmt.ColumnText(0)
-					u.Bio = &bio
-				}
-				u.Name = stmt.ColumnText(1)
-				u.Age = int(stmt.ColumnInt64(2))
-				u.Score = stmt.ColumnFloat(3)
-				u.ID = uint32(stmt.ColumnInt64(4))
-				u.Active = stmt.ColumnBool(5)
-				results = append(results, u)
-				return nil
-			},
+		rows, err := conn.raw.QueryContext(ctx, q, []driver.NamedValue{{Ordinal: 1, Value: int64(25)}, {Ordinal: 2, Value: int64(35)}})
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
 
-		if err := sqlitex.ExecuteTransient(conn, "SELECT bio, surname, age, score, id, active FROM users WHERE age BETWEEN ? AND ? ORDER BY age ASC LIMIT 10;", opts); err != nil {
+		results := make([]User, 0, 10)
+		for {
+			err := rows.Next(dest)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				_ = rows.Close()
+				pool.Put(conn)
+				b.Fatal(err)
+			}
+			var u User
+			scanRawBenchUser(dest, &u)
+			results = append(results, u)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -287,9 +335,10 @@ func runSelectFilter_Transient_Dema(b *testing.B, db *DB) {
 
 // --- Insert Runners ---
 
-func runInsert_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runInsert_Cached_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = "INSERT INTO users (bio, surname, age, score, active) VALUES (?, ?, ?, ?, ?);"
 	b.ReportAllocs()
 
 	var i int
@@ -300,10 +349,14 @@ func runInsert_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		opts := &sqlitex.ExecOptions{
-			Args: []any{nil, fmt.Sprintf("BenchRaw-%d", i), int64(30), 95.5, true},
+		args := []driver.NamedValue{
+			{Ordinal: 1, Value: nil},
+			{Ordinal: 2, Value: fmt.Sprintf("BenchRaw-%d", i)},
+			{Ordinal: 3, Value: int64(30)},
+			{Ordinal: 4, Value: 95.5},
+			{Ordinal: 5, Value: true},
 		}
-		if err := sqlitex.Execute(conn, "INSERT INTO users (bio, surname, age, score, active) VALUES (?, ?, ?, ?, ?);", opts); err != nil {
+		if err := rawExecStmt(ctx, conn, q, true, args); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -331,9 +384,10 @@ func runInsert_Cached_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runInsert_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runInsert_Transient_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = "INSERT INTO users (bio, surname, age, score, active) VALUES (?, ?, ?, ?, ?);"
 	b.ReportAllocs()
 
 	var i int
@@ -344,10 +398,14 @@ func runInsert_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		opts := &sqlitex.ExecOptions{
-			Args: []any{nil, fmt.Sprintf("BenchRaw-%d", i), int64(30), 95.5, true},
+		args := []driver.NamedValue{
+			{Ordinal: 1, Value: nil},
+			{Ordinal: 2, Value: fmt.Sprintf("BenchRaw-%d", i)},
+			{Ordinal: 3, Value: int64(30)},
+			{Ordinal: 4, Value: 95.5},
+			{Ordinal: 5, Value: true},
 		}
-		if err := sqlitex.ExecuteTransient(conn, "INSERT INTO users (bio, surname, age, score, active) VALUES (?, ?, ?, ?, ?);", opts); err != nil {
+		if err := rawExecStmt(ctx, conn, q, false, args); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -377,9 +435,10 @@ func runInsert_Transient_Dema(b *testing.B, db *DB) {
 
 // --- Update Runners ---
 
-func runUpdate_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runUpdate_Cached_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = "UPDATE users SET surname = ?, age = ? WHERE id = ?;"
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -388,10 +447,12 @@ func runUpdate_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		opts := &sqlitex.ExecOptions{
-			Args: []any{"UpdatedRaw", int64(33), int64(1)},
+		args := []driver.NamedValue{
+			{Ordinal: 1, Value: "UpdatedRaw"},
+			{Ordinal: 2, Value: int64(33)},
+			{Ordinal: 3, Value: int64(1)},
 		}
-		if err := sqlitex.Execute(conn, "UPDATE users SET surname = ?, age = ? WHERE id = ?;", opts); err != nil {
+		if err := rawExecStmt(ctx, conn, q, true, args); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -416,9 +477,10 @@ func runUpdate_Cached_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runUpdate_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runUpdate_Transient_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = "UPDATE users SET surname = ?, age = ? WHERE id = ?;"
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -427,10 +489,12 @@ func runUpdate_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		opts := &sqlitex.ExecOptions{
-			Args: []any{"UpdatedRaw", int64(33), int64(1)},
+		args := []driver.NamedValue{
+			{Ordinal: 1, Value: "UpdatedRaw"},
+			{Ordinal: 2, Value: int64(33)},
+			{Ordinal: 3, Value: int64(1)},
 		}
-		if err := sqlitex.ExecuteTransient(conn, "UPDATE users SET surname = ?, age = ? WHERE id = ?;", opts); err != nil {
+		if err := rawExecStmt(ctx, conn, q, false, args); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -457,9 +521,11 @@ func runUpdate_Transient_Dema(b *testing.B, db *DB) {
 
 // --- Upsert Runners ---
 
-func runUpsert_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runUpsert_Cached_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `INSERT INTO products (sku, name, price, stock, category) VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT(sku) DO UPDATE SET name = excluded.name, price = excluded.price, stock = excluded.stock, category = excluded.category;`
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -468,12 +534,14 @@ func runUpsert_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		opts := &sqlitex.ExecOptions{
-			Args: []any{"SKU-0001", "Raw Product", int64(100), int64(50), "Electronics"},
+		args := []driver.NamedValue{
+			{Ordinal: 1, Value: "SKU-0001"},
+			{Ordinal: 2, Value: "Raw Product"},
+			{Ordinal: 3, Value: int64(100)},
+			{Ordinal: 4, Value: int64(50)},
+			{Ordinal: 5, Value: "Electronics"},
 		}
-		sql := `INSERT INTO products (sku, name, price, stock, category) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT(sku) DO UPDATE SET name = excluded.name, price = excluded.price, stock = excluded.stock, category = excluded.category;`
-		if err := sqlitex.Execute(conn, sql, opts); err != nil {
+		if err := rawExecStmt(ctx, conn, q, true, args); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -500,9 +568,11 @@ func runUpsert_Cached_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runUpsert_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runUpsert_Transient_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `INSERT INTO products (sku, name, price, stock, category) VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT(sku) DO UPDATE SET name = excluded.name, price = excluded.price, stock = excluded.stock, category = excluded.category;`
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -511,12 +581,14 @@ func runUpsert_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		opts := &sqlitex.ExecOptions{
-			Args: []any{"SKU-0001", "Raw Product", int64(100), int64(50), "Electronics"},
+		args := []driver.NamedValue{
+			{Ordinal: 1, Value: "SKU-0001"},
+			{Ordinal: 2, Value: "Raw Product"},
+			{Ordinal: 3, Value: int64(100)},
+			{Ordinal: 4, Value: int64(50)},
+			{Ordinal: 5, Value: "Electronics"},
 		}
-		sql := `INSERT INTO products (sku, name, price, stock, category) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT(sku) DO UPDATE SET name = excluded.name, price = excluded.price, stock = excluded.stock, category = excluded.category;`
-		if err := sqlitex.ExecuteTransient(conn, sql, opts); err != nil {
+		if err := rawExecStmt(ctx, conn, q, false, args); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -667,9 +739,11 @@ func BenchmarkUpsert_Transient_Dema(b *testing.B) {
 
 // --- Count Runners ---
 
-func runCount_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runCount_Cached_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `SELECT COUNT(*) FROM "users";`
+	dest := make([]driver.Value, 1)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -678,15 +752,25 @@ func runCount_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		var count int64
-		opts := &sqlitex.ExecOptions{
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				count = stmt.ColumnInt64(0)
-				return nil
-			},
+		stmt, err := conn.getOrPrepare(ctx, q)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
-
-		if err := sqlitex.Execute(conn, `SELECT COUNT(*) FROM "users";`, opts); err != nil {
+		rows, err := stmt.QueryContext(ctx, nil)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		var count int64
+		if err := rows.Next(dest); err == nil {
+			count = dest[0].(int64)
+		} else if err != io.EOF {
+			_ = rows.Close()
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -713,9 +797,11 @@ func runCount_Cached_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runCount_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runCount_Transient_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `SELECT COUNT(*) FROM "users";`
+	dest := make([]driver.Value, 1)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -724,15 +810,20 @@ func runCount_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		var count int64
-		opts := &sqlitex.ExecOptions{
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				count = stmt.ColumnInt64(0)
-				return nil
-			},
+		rows, err := conn.raw.QueryContext(ctx, q, nil)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
-
-		if err := sqlitex.ExecuteTransient(conn, `SELECT COUNT(*) FROM "users";`, opts); err != nil {
+		var count int64
+		if err := rows.Next(dest); err == nil {
+			count = dest[0].(int64)
+		} else if err != io.EOF {
+			_ = rows.Close()
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -785,9 +876,10 @@ func BenchmarkCount_Transient_Dema(b *testing.B) {
 
 // --- Delete Runners ---
 
-func runDelete_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runDelete_Cached_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `DELETE FROM "users" WHERE id = ?;`
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -796,10 +888,8 @@ func runDelete_Cached_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		opts := &sqlitex.ExecOptions{
-			Args: []any{int64(999999)},
-		}
-		if err := sqlitex.Execute(conn, `DELETE FROM "users" WHERE id = ?;`, opts); err != nil {
+		args := []driver.NamedValue{{Ordinal: 1, Value: int64(999999)}}
+		if err := rawExecStmt(ctx, conn, q, true, args); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -822,9 +912,10 @@ func runDelete_Cached_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runDelete_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runDelete_Transient_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `DELETE FROM "users" WHERE id = ?;`
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -833,10 +924,8 @@ func runDelete_Transient_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		opts := &sqlitex.ExecOptions{
-			Args: []any{int64(999999)},
-		}
-		if err := sqlitex.ExecuteTransient(conn, `DELETE FROM "users" WHERE id = ?;`, opts); err != nil {
+		args := []driver.NamedValue{{Ordinal: 1, Value: int64(999999)}}
+		if err := rawExecStmt(ctx, conn, q, false, args); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -885,9 +974,11 @@ func BenchmarkDelete_Transient_Dema(b *testing.B) {
 
 // --- Returning Runners ---
 
-func runInsert_Returning_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runInsert_Returning_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `INSERT INTO users (bio, surname, age, score, active) VALUES (?, ?, ?, ?, ?) RETURNING bio, surname, age, score, id, active;`
+	dest := make([]driver.Value, 6)
 	b.ReportAllocs()
 
 	var i int
@@ -898,23 +989,32 @@ func runInsert_Returning_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		var u User
-		opts := &sqlitex.ExecOptions{
-			Args: []any{nil, fmt.Sprintf("BenchRaw-%d", i), int64(30), 95.5, true},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				if !stmt.ColumnIsNull(0) {
-					bio := stmt.ColumnText(0)
-					u.Bio = &bio
-				}
-				u.Name = stmt.ColumnText(1)
-				u.Age = int(stmt.ColumnInt64(2))
-				u.Score = stmt.ColumnFloat(3)
-				u.ID = uint32(stmt.ColumnInt64(4))
-				u.Active = stmt.ColumnBool(5)
-				return nil
-			},
+		stmt, err := conn.getOrPrepare(ctx, q)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
-		if err := sqlitex.Execute(conn, `INSERT INTO users (bio, surname, age, score, active) VALUES (?, ?, ?, ?, ?) RETURNING bio, surname, age, score, id, active;`, opts); err != nil {
+		args := []driver.NamedValue{
+			{Ordinal: 1, Value: nil},
+			{Ordinal: 2, Value: fmt.Sprintf("BenchRaw-%d", i)},
+			{Ordinal: 3, Value: int64(30)},
+			{Ordinal: 4, Value: 95.5},
+			{Ordinal: 5, Value: true},
+		}
+		rows, err := stmt.QueryContext(ctx, args)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		var u User
+		if err := rows.Next(dest); err == nil {
+			scanRawBenchUser(dest, &u)
+		} else if err != io.EOF {
+			_ = rows.Close()
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -943,9 +1043,12 @@ func runInsert_Returning_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runInsert_Then_Select_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runInsert_Then_Select_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const insQ = "INSERT INTO users (bio, surname, age, score, active) VALUES (?, ?, ?, ?, ?);"
+	const selQ = "SELECT bio, surname, age, score, id, active FROM users WHERE surname = ? LIMIT 1;"
+	dest := make([]driver.Value, 6)
 	b.ReportAllocs()
 
 	var i int
@@ -957,10 +1060,14 @@ func runInsert_Then_Select_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		insertOpts := &sqlitex.ExecOptions{
-			Args: []any{nil, name, int64(30), 95.5, true},
+		insertArgs := []driver.NamedValue{
+			{Ordinal: 1, Value: nil},
+			{Ordinal: 2, Value: name},
+			{Ordinal: 3, Value: int64(30)},
+			{Ordinal: 4, Value: 95.5},
+			{Ordinal: 5, Value: true},
 		}
-		if err := sqlitex.Execute(conn, "INSERT INTO users (bio, surname, age, score, active) VALUES (?, ?, ?, ?, ?);", insertOpts); err != nil {
+		if err := rawExecStmt(ctx, conn, insQ, true, insertArgs); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -970,23 +1077,25 @@ func runInsert_Then_Select_Raw(b *testing.B, pool *sqlitex.Pool) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		var u User
-		selectOpts := &sqlitex.ExecOptions{
-			Args: []any{name},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				if !stmt.ColumnIsNull(0) {
-					bio := stmt.ColumnText(0)
-					u.Bio = &bio
-				}
-				u.Name = stmt.ColumnText(1)
-				u.Age = int(stmt.ColumnInt64(2))
-				u.Score = stmt.ColumnFloat(3)
-				u.ID = uint32(stmt.ColumnInt64(4))
-				u.Active = stmt.ColumnBool(5)
-				return nil
-			},
+		stmt, err := conn.getOrPrepare(ctx, selQ)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
-		if err := sqlitex.Execute(conn, "SELECT bio, surname, age, score, id, active FROM users WHERE surname = ? LIMIT 1;", selectOpts); err != nil {
+		rows, err := stmt.QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: name}})
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		var u User
+		if err := rows.Next(dest); err == nil {
+			scanRawBenchUser(dest, &u)
+		} else if err != io.EOF {
+			_ = rows.Close()
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -1022,9 +1131,11 @@ func runInsert_Then_Select_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runUpdate_Returning_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runUpdate_Returning_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `UPDATE users SET surname = ?, age = ? WHERE id = ? RETURNING bio, surname, age, score, id, active;`
+	dest := make([]driver.Value, 6)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -1033,23 +1144,30 @@ func runUpdate_Returning_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		var u User
-		opts := &sqlitex.ExecOptions{
-			Args: []any{"UpdatedRaw", int64(33), int64(1)},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				if !stmt.ColumnIsNull(0) {
-					bio := stmt.ColumnText(0)
-					u.Bio = &bio
-				}
-				u.Name = stmt.ColumnText(1)
-				u.Age = int(stmt.ColumnInt64(2))
-				u.Score = stmt.ColumnFloat(3)
-				u.ID = uint32(stmt.ColumnInt64(4))
-				u.Active = stmt.ColumnBool(5)
-				return nil
-			},
+		stmt, err := conn.getOrPrepare(ctx, q)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
-		if err := sqlitex.Execute(conn, `UPDATE users SET surname = ?, age = ? WHERE id = ? RETURNING bio, surname, age, score, id, active;`, opts); err != nil {
+		args := []driver.NamedValue{
+			{Ordinal: 1, Value: "UpdatedRaw"},
+			{Ordinal: 2, Value: int64(33)},
+			{Ordinal: 3, Value: int64(1)},
+		}
+		rows, err := stmt.QueryContext(ctx, args)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		var u User
+		if err := rows.Next(dest); err == nil {
+			scanRawBenchUser(dest, &u)
+		} else if err != io.EOF {
+			_ = rows.Close()
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}
@@ -1075,9 +1193,11 @@ func runUpdate_Returning_Dema(b *testing.B, db *DB) {
 	}
 }
 
-func runDelete_Returning_Raw(b *testing.B, pool *sqlitex.Pool) {
+func runDelete_Returning_Raw(b *testing.B, pool *connPool) {
 	b.Helper()
 	ctx := context.Background()
+	const q = `DELETE FROM "users" WHERE id = ? RETURNING id;`
+	dest := make([]driver.Value, 1)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -1086,15 +1206,25 @@ func runDelete_Returning_Raw(b *testing.B, pool *sqlitex.Pool) {
 			b.Fatal(err)
 		}
 
-		var u User
-		opts := &sqlitex.ExecOptions{
-			Args: []any{int64(999999)},
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				u.ID = uint32(stmt.ColumnInt64(0))
-				return nil
-			},
+		stmt, err := conn.getOrPrepare(ctx, q)
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
 		}
-		if err := sqlitex.Execute(conn, `DELETE FROM "users" WHERE id = ? RETURNING id;`, opts); err != nil {
+		rows, err := stmt.QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: int64(999999)}})
+		if err != nil {
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		var u User
+		if err := rows.Next(dest); err == nil {
+			u.ID = uint32(dest[0].(int64))
+		} else if err != io.EOF {
+			_ = rows.Close()
+			pool.Put(conn)
+			b.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
 			pool.Put(conn)
 			b.Fatal(err)
 		}

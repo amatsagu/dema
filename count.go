@@ -2,11 +2,11 @@ package dema
 
 import (
 	"context"
+	"database/sql/driver"
+	"io"
 	"reflect"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 type CountBuilder[T any] struct {
@@ -117,19 +117,18 @@ func (b CountBuilder[T]) Page(current, size int) CountBuilder[T] {
 	return b
 }
 
-func (b CountBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.ExecOptions) string {
+func (b CountBuilder[T]) buildSQL(table *tableInfo, args []driver.NamedValue) (string, []driver.NamedValue) {
 	if b.cond == nil && !b.hasLim && !b.hasOff {
 		if b.column == "" || b.column == "*" {
 			if table.defaultCountSQL != "" {
-				return table.defaultCountSQL
+				return table.defaultCountSQL, args
 			}
 		} else if col, ok := table.colByName[b.column]; ok && col.countSQL != "" {
-			return col.countSQL
+			return col.countSQL, args
 		}
 	}
 
 	qb := getQueryBuffer()
-	defer putQueryBuffer(qb)
 
 	qb.WriteString(`SELECT COUNT(`)
 	if b.column == "" || b.column == "*" {
@@ -146,7 +145,7 @@ func (b CountBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.ExecOptions) s
 	if b.cond != nil {
 		qb.WriteString(` WHERE `)
 		b.cond.writeSQL(qb)
-		opts.Args = b.cond.appendArgs(opts.Args)
+		args = b.cond.appendArgs(args)
 	}
 
 	if b.hasLim {
@@ -159,7 +158,9 @@ func (b CountBuilder[T]) buildSQL(table *tableInfo, opts *sqlitex.ExecOptions) s
 	}
 	qb.WriteString(`;`)
 
-	return table.getSelectSQL(qb.buf)
+	querySQL := table.getSelectSQL(qb.buf)
+	putQueryBuffer(qb)
+	return querySQL, args
 }
 
 func (b CountBuilder[T]) SQL() string {
@@ -175,10 +176,11 @@ func (b CountBuilder[T]) SQL() string {
 	if table == nil {
 		return ""
 	}
-	opts := getExecOptions()
-	defer putExecOptions(opts)
-	opts.Args = opts.Args[:0]
-	return b.buildSQL(table, opts)
+	scratch := getExecScratch()
+	querySQL, args := b.buildSQL(table, scratch.args)
+	scratch.args = args
+	putExecScratch(scratch)
+	return querySQL
 }
 
 func (b CountBuilder[T]) Run(ctx context.Context, cache bool) (int64, error) {
@@ -196,38 +198,36 @@ func (b CountBuilder[T]) Run(ctx context.Context, cache bool) (int64, error) {
 		}
 	}
 
+	scratch := getExecScratch()
+	querySQL, args := b.buildSQL(table, scratch.args)
+	scratch.args = args
+
 	conn, err := b.db.pool.Take(ctx)
 	if err != nil {
+		putExecScratch(scratch)
 		return 0, lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "COUNT").
 			Include("dema_expected", "connection from pool")
 	}
-	defer b.db.pool.Put(conn)
 
-	return b.executeWithConn(conn, table, cache)
+	count, err := executeCountSQL(ctx, conn, table, querySQL, cache, scratch)
+	putExecScratch(scratch)
+	b.db.pool.Put(conn)
+	return count, err
 }
 
-func (b CountBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, cache bool) (int64, error) {
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
+func (b CountBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn, table *tableInfo, cache bool) (int64, error) {
+	scratch := getExecScratch()
+	querySQL, args := b.buildSQL(table, scratch.args)
+	scratch.args = args
+	count, err := executeCountSQL(ctx, conn, table, querySQL, cache, scratch)
+	putExecScratch(scratch)
+	return count, err
+}
 
-	querySQL := b.buildSQL(table, opts)
-
-	var count int64
-	opts.ResultFunc = func(stmt *sqlite.Stmt) error {
-		count = stmt.ColumnInt64(0)
-		return nil
-	}
-
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, querySQL, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, querySQL, opts)
-	}
-	putExecOptions(opts)
-
+func executeCountSQL(ctx context.Context, conn *pooledConn, table *tableInfo, querySQL string, cache bool, scratch *execScratch) (int64, error) {
+	rows, err := conn.queryRows(ctx, querySQL, cache, scratch.args)
 	if err != nil {
 		return 0, lumo.WrapError(err).
 			Include("dema_table", table.name).
@@ -235,5 +235,24 @@ func (b CountBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, ca
 			Include("dema_expected", "successful execution")
 	}
 
+	dest := scratch.ensureDest(1)
+	var count int64
+	err = rows.Next(dest)
+	if err == nil {
+		count = asInt64(dest[0])
+	} else if err != io.EOF {
+		_ = rows.Close()
+		return 0, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", "COUNT").
+			Include("dema_expected", "successful execution")
+	}
+
+	if err := rows.Close(); err != nil {
+		return 0, lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", "COUNT").
+			Include("dema_expected", "successful execution")
+	}
 	return count, nil
 }

@@ -2,12 +2,11 @@ package dema
 
 import (
 	"context"
+	"database/sql/driver"
 	"reflect"
 	"unsafe"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 func extractSingleRow(arg any) (unsafe.Pointer, reflect.Type, bool) {
@@ -92,8 +91,9 @@ func (db *DB) Insert(args ...any) error {
 					Include("dema_operation", "INSERT").
 					Include("dema_expected", "connection from pool")
 			}
-			defer db.pool.Put(conn)
-			return executeInsertSingle(conn, table, p, cache)
+			err = executeInsertSingle(ctx, conn, table, p, cache)
+			db.pool.Put(conn)
+			return err
 		}
 	}
 
@@ -131,9 +131,9 @@ func (db *DB) Insert(args ...any) error {
 			Include("dema_operation", "INSERT").
 			Include("dema_expected", "connection from pool")
 	}
-	defer db.pool.Put(conn)
-
-	return executeInsertRowVals(conn, table, rowVals, cache)
+	err = executeInsertRowVals(ctx, conn, table, rowVals, cache)
+	db.pool.Put(conn)
+	return err
 }
 
 func parseContextCacheAndRows(args []any) (context.Context, bool, []reflect.Value, error) {
@@ -186,33 +186,30 @@ func parseContextAndRows(args []any) (context.Context, []reflect.Value, error) {
 	return ctx, rows, err
 }
 
-func executeInsertSingle(conn *sqlite.Conn, table *tableInfo, p unsafe.Pointer, cache bool) error {
+func executeInsertSingle(ctx context.Context, conn *pooledConn, table *tableInfo, p unsafe.Pointer, cache bool) error {
+	scratch := getExecScratch()
+	err := executeInsertSingleWithScratch(ctx, conn, table, p, cache, scratch)
+	putExecScratch(scratch)
+	return err
+}
+
+func executeInsertSingleWithScratch(ctx context.Context, conn *pooledConn, table *tableInfo, p unsafe.Pointer, cache bool, scratch *execScratch) error {
 	mask := table.getNonZeroColMask(p)
 	sql, cols := table.getInsertPlan(mask)
 
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
-
-	for _, col := range cols {
-		val, _, err := col.extractValue(p)
+	namedArgs := scratch.resetArgsCap(len(cols))
+	for i, col := range cols {
+		val, err := col.extractValue(p)
 		if err != nil {
-			putExecOptions(opts)
 			return lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", "INSERT").
 				Include("dema_expected", "field value extraction")
 		}
-		opts.Args = append(opts.Args, val)
+		namedArgs[i] = driver.NamedValue{Ordinal: i + 1, Value: val}
 	}
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, sql, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, sql, opts)
-	}
-	putExecOptions(opts)
-	if err != nil {
+	if err := conn.execSingle(ctx, sql, cache, namedArgs); err != nil {
 		return lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "INSERT").
@@ -221,7 +218,8 @@ func executeInsertSingle(conn *sqlite.Conn, table *tableInfo, p unsafe.Pointer, 
 	return nil
 }
 
-func executeInsertRowVals(conn *sqlite.Conn, table *tableInfo, rows []reflect.Value, cache bool) error {
+func executeInsertRowVals(ctx context.Context, conn *pooledConn, table *tableInfo, rows []reflect.Value, cache bool) error {
+	scratch := getExecScratch()
 	for i := range rows {
 		rowVal := rows[i]
 		if !rowVal.CanAddr() {
@@ -230,10 +228,12 @@ func executeInsertRowVals(conn *sqlite.Conn, table *tableInfo, rows []reflect.Va
 			rowVal = addr
 		}
 		p := rowVal.Addr().UnsafePointer()
-		if err := executeInsertSingle(conn, table, p, cache); err != nil {
+		if err := executeInsertSingleWithScratch(ctx, conn, table, p, cache, scratch); err != nil {
+			putExecScratch(scratch)
 			return err
 		}
 	}
+	putExecScratch(scratch)
 	return nil
 }
 
@@ -298,8 +298,9 @@ func (db *DB) Upsert(args ...any) error {
 					Include("dema_operation", "UPSERT").
 					Include("dema_expected", "connection from pool")
 			}
-			defer db.pool.Put(conn)
-			return executeUpsertSingle(conn, table, p, cache)
+			err = executeUpsertSingle(ctx, conn, table, p, cache)
+			db.pool.Put(conn)
+			return err
 		}
 	}
 
@@ -344,41 +345,38 @@ func (db *DB) Upsert(args ...any) error {
 			Include("dema_operation", "UPSERT").
 			Include("dema_expected", "connection from pool")
 	}
-	defer db.pool.Put(conn)
-
-	return executeUpsertRowVals(conn, table, rowVals, cache)
+	err = executeUpsertRowVals(ctx, conn, table, rowVals, cache)
+	db.pool.Put(conn)
+	return err
 }
 
-func executeUpsertSingle(conn *sqlite.Conn, table *tableInfo, p unsafe.Pointer, cache bool) error {
+func executeUpsertSingle(ctx context.Context, conn *pooledConn, table *tableInfo, p unsafe.Pointer, cache bool) error {
+	scratch := getExecScratch()
+	err := executeUpsertSingleWithScratch(ctx, conn, table, p, cache, scratch)
+	putExecScratch(scratch)
+	return err
+}
+
+func executeUpsertSingleWithScratch(ctx context.Context, conn *pooledConn, table *tableInfo, p unsafe.Pointer, cache bool, scratch *execScratch) error {
 	mask := table.getNonZeroColMask(p)
 	sql, cols := table.getUpsertPlan(mask)
 	if len(cols) == 0 {
 		return nil
 	}
 
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
-
-	for _, col := range cols {
-		val, _, err := col.extractValue(p)
+	namedArgs := scratch.resetArgsCap(len(cols))
+	for i, col := range cols {
+		val, err := col.extractValue(p)
 		if err != nil {
-			putExecOptions(opts)
 			return lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", "UPSERT").
 				Include("dema_expected", "field value extraction")
 		}
-		opts.Args = append(opts.Args, val)
+		namedArgs[i] = driver.NamedValue{Ordinal: i + 1, Value: val}
 	}
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, sql, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, sql, opts)
-	}
-	putExecOptions(opts)
-	if err != nil {
+	if err := conn.execSingle(ctx, sql, cache, namedArgs); err != nil {
 		return lumo.WrapError(err).
 			Include("dema_table", table.name).
 			Include("dema_operation", "UPSERT").
@@ -387,7 +385,8 @@ func executeUpsertSingle(conn *sqlite.Conn, table *tableInfo, p unsafe.Pointer, 
 	return nil
 }
 
-func executeUpsertRowVals(conn *sqlite.Conn, table *tableInfo, rows []reflect.Value, cache bool) error {
+func executeUpsertRowVals(ctx context.Context, conn *pooledConn, table *tableInfo, rows []reflect.Value, cache bool) error {
+	scratch := getExecScratch()
 	for i := range rows {
 		rowVal := rows[i]
 		if !rowVal.CanAddr() {
@@ -396,9 +395,11 @@ func executeUpsertRowVals(conn *sqlite.Conn, table *tableInfo, rows []reflect.Va
 			rowVal = addr
 		}
 		p := rowVal.Addr().UnsafePointer()
-		if err := executeUpsertSingle(conn, table, p, cache); err != nil {
+		if err := executeUpsertSingleWithScratch(ctx, conn, table, p, cache, scratch); err != nil {
+			putExecScratch(scratch)
 			return err
 		}
 	}
+	putExecScratch(scratch)
 	return nil
 }

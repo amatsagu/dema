@@ -4,11 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
-func setupBenchDiskDB(b *testing.B) (*DB, *sqlitex.Pool) {
+func setupBenchDiskDB(b *testing.B) (*DB, *connPool) {
 	b.Helper()
 	d, err := os.MkdirTemp(".", ".bench_disk_*")
 	if err != nil {

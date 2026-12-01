@@ -1,28 +1,63 @@
 package dema
 
 import (
+	"database/sql/driver"
 	"strconv"
 	"sync"
-
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
-var execOptsPool = sync.Pool{
+type execScratch struct {
+	args []driver.NamedValue
+	dest []driver.Value
+}
+
+var execScratchPool = sync.Pool{
 	New: func() any {
-		return &sqlitex.ExecOptions{
-			Args: make([]any, 0, 16),
+		return &execScratch{
+			args: make([]driver.NamedValue, 0, 16),
+			dest: make([]driver.Value, 0, 16),
 		}
 	},
 }
 
-func getExecOptions() *sqlitex.ExecOptions {
-	return execOptsPool.Get().(*sqlitex.ExecOptions)
+func getExecScratch() *execScratch {
+	return execScratchPool.Get().(*execScratch)
 }
 
-func putExecOptions(opts *sqlitex.ExecOptions) {
-	opts.Args = opts.Args[:0]
-	opts.ResultFunc = nil
-	execOptsPool.Put(opts)
+func putExecScratch(s *execScratch) {
+	if cap(s.args) > 1024 || cap(s.dest) > 256 {
+		return
+	}
+	clear(s.args)
+	s.args = s.args[:0]
+	clear(s.dest)
+	s.dest = s.dest[:0]
+	execScratchPool.Put(s)
+}
+
+func (s *execScratch) ensureDest(n int) []driver.Value {
+	if cap(s.dest) < n {
+		s.dest = make([]driver.Value, n)
+	} else {
+		s.dest = s.dest[:n]
+	}
+	return s.dest
+}
+
+func (s *execScratch) resetArgsCap(n int) []driver.NamedValue {
+	if cap(s.args) < n {
+		s.args = make([]driver.NamedValue, n)
+	} else {
+		s.args = s.args[:n]
+	}
+	return s.args
+}
+
+func appendNamedArg(args []driver.NamedValue, val any) []driver.NamedValue {
+	return append(args, driver.NamedValue{
+		Ordinal: len(args) + 1,
+		Value:   val,
+	})
 }
 
 type queryBuffer struct {

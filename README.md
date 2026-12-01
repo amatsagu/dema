@@ -1,6 +1,6 @@
 # dema
 
-Type-safe SQLite ORM-like query builder for Go, built on [zombiezen.com/go/sqlite](https://pkg.go.dev/zombiezen.com/go/sqlite).
+Type-safe SQLite ORM-like query builder for Go, built on [github.com/mattn/go-sqlite3](https://github.com/mattn/go-sqlite3).
 
 > [!Important]
 > Pieces of this library were created with help of artificial intelligence, so the code may appear weird at times. This library is created mainly for my own silly projects but it's left public under MIT license for anyone.
@@ -46,12 +46,13 @@ func main() {
 ## Connection
 
 ```go
-db, _ := dema.Open(":memory:")                                       // in-memory
-db, _ := dema.Open("app.db")                                        // file, defaults
-db, _ := dema.Open("app.db", 20, sqlite.OpenReadWrite|sqlite.OpenWAL) // custom
+db, _ := dema.Open(":memory:")                          // in-memory
+db, _ := dema.Open("app.db")                            // file, pool=10, WAL mode
+db, _ := dema.Open("app.db", 20, "_busy_timeout=10000") // custom pool size & DSN params
 // With connection hook (PRAGMAs, custom functions):
-db, _ := dema.Open("app.db", func(conn *sqlite.Conn) error {
-    return sqlitex.ExecuteTransient(conn, "PRAGMA foreign_keys = ON;", nil)
+db, _ := dema.Open("app.db", func(conn *sqlite3.SQLiteConn) error {
+    _, err := conn.Exec("PRAGMA foreign_keys = ON;", nil)
+    return err
 })
 db.Close()
 ```

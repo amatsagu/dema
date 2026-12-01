@@ -2,12 +2,11 @@ package dema
 
 import (
 	"context"
+	"database/sql/driver"
 	"reflect"
 	"unsafe"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 type setClause struct {
@@ -20,10 +19,7 @@ type UpdateBuilder[T any] struct {
 	row     T
 	db      *DB
 	table   *tableInfo
-	set0    setClause
-	set1    setClause
-	set2    setClause
-	set3    setClause
+	sets    [4]setClause
 	extra   []setClause
 	numSets uint8
 	hasRow  bool
@@ -48,16 +44,9 @@ func (db *DB) Update[T any](rows ...T) UpdateBuilder[T] {
 
 func (b UpdateBuilder[T]) Set[V any](field Field[T, V], val V) UpdateBuilder[T] {
 	s := setClause{col: field.Name, val: val}
-	switch b.numSets {
-	case 0:
-		b.set0 = s
-	case 1:
-		b.set1 = s
-	case 2:
-		b.set2 = s
-	case 3:
-		b.set3 = s
-	default:
+	if b.numSets < 4 {
+		b.sets[b.numSets] = s
+	} else {
 		b.extra = append(b.extra, s)
 	}
 	b.numSets++
@@ -77,21 +66,22 @@ func (b UpdateBuilder[T]) Row(row T) UpdateBuilder[T] {
 
 func (b UpdateBuilder[T]) Returning(fields ...any) UpdateReturningBuilder[T] {
 	if len(fields) == 0 {
-		return UpdateReturningBuilder[T]{
-			builder:   b,
-			numFields: 0,
-		}
+		return UpdateReturningBuilder[T]{builder: b}
 	}
 	if len(fields) == 1 {
+		col0 := extractReturningColName(fields[0])
+		if col0 == "" || col0 == "*" {
+			return UpdateReturningBuilder[T]{builder: b}
+		}
 		return UpdateReturningBuilder[T]{
 			builder:   b,
-			field0:    fields[0],
+			col0:      col0,
 			numFields: 1,
 		}
 	}
 	return UpdateReturningBuilder[T]{
 		builder:   b,
-		fields:    fields,
+		cols:      collectReturningCols(fields),
 		numFields: 2,
 	}
 }
@@ -118,12 +108,13 @@ func (b UpdateBuilder[T]) Run(ctx context.Context, cache bool) error {
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "connection from pool")
 	}
-	defer b.db.pool.Put(conn)
 
-	return b.executeWithConn(conn, table, cache)
+	err = b.executeWithConn(ctx, conn, table, cache)
+	b.db.pool.Put(conn)
+	return err
 }
 
-func (b UpdateBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, cache bool) error {
+func (b UpdateBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn, table *tableInfo, cache bool) error {
 	if b.hasRow {
 		if table.onUpdate != nil {
 			rowCopy := b.row
@@ -135,7 +126,7 @@ func (b UpdateBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, c
 			}
 			b.row = rowCopy
 		}
-		return executeUpdateRow(conn, table, b.row, cache)
+		return executeUpdateRow(ctx, conn, table, b.row, cache)
 	}
 
 	if b.numSets == 0 {
@@ -161,30 +152,31 @@ func (b UpdateBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, c
 		}
 	}
 
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
+	scratch := getExecScratch()
 
-	if eq, ok := b.cond.(fastEqualCondition); ok && b.numSets <= 2 {
-		if sql := table.getFastUpdateEqualSQL(b.numSets, b.set0.col, b.set1.col, eq.equalCol()); sql != "" {
-			opts.Args = append(opts.Args, encodeValue(b.set0.val))
-			if b.numSets == 2 {
-				opts.Args = append(opts.Args, encodeValue(b.set1.val))
+	if b.numSets <= 2 {
+		if eq, ok := b.cond.(fastEqualCondition); ok {
+			if sql := table.getFastUpdateEqualSQL(b.numSets, b.sets[0].col, b.sets[1].col, eq.equalCol()); sql != "" {
+				if b.numSets == 1 {
+					namedArgs := scratch.resetArgsCap(2)
+					namedArgs[0] = driver.NamedValue{Ordinal: 1, Value: normalizeDriverArg(b.sets[0].val)}
+					namedArgs[1] = driver.NamedValue{Ordinal: 2, Value: eq.equalArg()}
+				} else {
+					namedArgs := scratch.resetArgsCap(3)
+					namedArgs[0] = driver.NamedValue{Ordinal: 1, Value: normalizeDriverArg(b.sets[0].val)}
+					namedArgs[1] = driver.NamedValue{Ordinal: 2, Value: normalizeDriverArg(b.sets[1].val)}
+					namedArgs[2] = driver.NamedValue{Ordinal: 3, Value: eq.equalArg()}
+				}
+				err := conn.execSingle(ctx, sql, cache, scratch.args)
+				putExecScratch(scratch)
+				if err != nil {
+					return lumo.WrapError(err).
+						Include("dema_table", table.name).
+						Include("dema_operation", "UPDATE").
+						Include("dema_expected", "successful execution")
+				}
+				return nil
 			}
-			opts.Args = append(opts.Args, eq.equalArg())
-			var err error
-			if cache {
-				err = sqlitex.Execute(conn, sql, opts)
-			} else {
-				err = sqlitex.ExecuteTransient(conn, sql, opts)
-			}
-			putExecOptions(opts)
-			if err != nil {
-				return lumo.WrapError(err).
-					Include("dema_table", table.name).
-					Include("dema_operation", "UPDATE").
-					Include("dema_expected", "successful execution")
-			}
-			return nil
 		}
 	}
 
@@ -196,42 +188,28 @@ func (b UpdateBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, c
 		if i > 0 {
 			qb.WriteString(", ")
 		}
-		var col string
-		var val any
-		switch i {
-		case 0:
-			col, val = b.set0.col, b.set0.val
-		case 1:
-			col, val = b.set1.col, b.set1.val
-		case 2:
-			col, val = b.set2.col, b.set2.val
-		case 3:
-			col, val = b.set3.col, b.set3.val
-		default:
-			s := b.extra[i-4]
-			col, val = s.col, s.val
+		var s setClause
+		if i < 4 {
+			s = b.sets[i]
+		} else {
+			s = b.extra[i-4]
 		}
 		qb.WriteString(`"`)
-		qb.WriteString(col)
+		qb.WriteString(s.col)
 		qb.WriteString(`" = ?`)
-		opts.Args = append(opts.Args, encodeValue(val))
+		scratch.args = appendNamedArg(scratch.args, normalizeDriverArg(s.val))
 	}
 
 	qb.WriteString(" WHERE ")
 	b.cond.writeSQL(qb)
-	opts.Args = b.cond.appendArgs(opts.Args)
+	scratch.args = b.cond.appendArgs(scratch.args)
 	qb.WriteString(";")
 
 	querySQL := table.getUpdateSQL(qb)
 	putQueryBuffer(qb)
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, querySQL, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, querySQL, opts)
-	}
-	putExecOptions(opts)
+	err := conn.execSingle(ctx, querySQL, cache, scratch.args)
+	putExecScratch(scratch)
 
 	if err != nil {
 		return lumo.WrapError(err).
@@ -293,8 +271,9 @@ func (db *DB) UpdateRow(args ...any) error {
 					Include("dema_operation", "UPDATE").
 					Include("dema_expected", "connection from pool")
 			}
-			defer db.pool.Put(conn)
-			return executeUpdateRowSingle(conn, table, p, true)
+			err = executeUpdateRowSingle(ctx, conn, table, p, true)
+			db.pool.Put(conn)
+			return err
 		}
 	}
 
@@ -350,25 +329,26 @@ func (db *DB) UpdateRow(args ...any) error {
 			Include("dema_operation", "UPDATE").
 			Include("dema_expected", "connection from pool")
 	}
-	defer db.pool.Put(conn)
 
-	return executeUpdateRowVal(conn, table, rowVal, true)
+	err = executeUpdateRowVal(ctx, conn, table, rowVal, true)
+	db.pool.Put(conn)
+	return err
 }
 
-func executeUpdateRow[T any](conn *sqlite.Conn, table *tableInfo, row T, cache bool) error {
-	return executeUpdateRowSingle(conn, table, unsafe.Pointer(&row), cache)
+func executeUpdateRow[T any](ctx context.Context, conn *pooledConn, table *tableInfo, row T, cache bool) error {
+	return executeUpdateRowSingle(ctx, conn, table, unsafe.Pointer(&row), cache)
 }
 
-func executeUpdateRowVal(conn *sqlite.Conn, table *tableInfo, rowVal reflect.Value, cache bool) error {
+func executeUpdateRowVal(ctx context.Context, conn *pooledConn, table *tableInfo, rowVal reflect.Value, cache bool) error {
 	if !rowVal.CanAddr() {
 		addr := reflect.New(rowVal.Type()).Elem()
 		addr.Set(rowVal)
 		rowVal = addr
 	}
-	return executeUpdateRowSingle(conn, table, rowVal.Addr().UnsafePointer(), cache)
+	return executeUpdateRowSingle(ctx, conn, table, rowVal.Addr().UnsafePointer(), cache)
 }
 
-func executeUpdateRowSingle(conn *sqlite.Conn, table *tableInfo, p unsafe.Pointer, cache bool) error {
+func executeUpdateRowSingle(ctx context.Context, conn *pooledConn, table *tableInfo, p unsafe.Pointer, cache bool) error {
 	if len(table.pkCols) == 0 {
 		return lumo.WrapString("update requires model with primary key field marked with 'pk' tag").
 			Include("dema_table", table.name).
@@ -382,28 +362,23 @@ func executeUpdateRowSingle(conn *sqlite.Conn, table *tableInfo, p unsafe.Pointe
 		return nil
 	}
 
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
+	scratch := getExecScratch()
+	namedArgs := scratch.resetArgsCap(len(cols))
 
-	for _, col := range cols {
-		val, _, err := col.extractValue(p)
+	for i, col := range cols {
+		val, err := col.extractValue(p)
 		if err != nil {
-			putExecOptions(opts)
+			putExecScratch(scratch)
 			return lumo.WrapError(err).
 				Include("dema_table", table.name).
 				Include("dema_operation", "UPDATE").
 				Include("dema_expected", "field value extraction")
 		}
-		opts.Args = append(opts.Args, val)
+		namedArgs[i] = driver.NamedValue{Ordinal: i + 1, Value: val}
 	}
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, sql, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, sql, opts)
-	}
-	putExecOptions(opts)
+	err := conn.execSingle(ctx, sql, cache, namedArgs)
+	putExecScratch(scratch)
 
 	if err != nil {
 		return lumo.WrapError(err).

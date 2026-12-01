@@ -4,8 +4,6 @@ import (
 	"context"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 type DeleteBuilder[T any] struct {
@@ -33,21 +31,22 @@ func (b DeleteBuilder[T]) Where(cond Condition) DeleteBuilder[T] {
 
 func (b DeleteBuilder[T]) Returning(fields ...any) DeleteReturningBuilder[T] {
 	if len(fields) == 0 {
-		return DeleteReturningBuilder[T]{
-			builder:   b,
-			numFields: 0,
-		}
+		return DeleteReturningBuilder[T]{builder: b}
 	}
 	if len(fields) == 1 {
+		col0 := extractReturningColName(fields[0])
+		if col0 == "" || col0 == "*" {
+			return DeleteReturningBuilder[T]{builder: b}
+		}
 		return DeleteReturningBuilder[T]{
 			builder:   b,
-			field0:    fields[0],
+			col0:      col0,
 			numFields: 1,
 		}
 	}
 	return DeleteReturningBuilder[T]{
 		builder:   b,
-		fields:    fields,
+		cols:      collectReturningCols(fields),
 		numFields: 2,
 	}
 }
@@ -90,25 +89,20 @@ func (b DeleteBuilder[T]) Run(ctx context.Context, cache bool) error {
 			Include("dema_operation", "DELETE").
 			Include("dema_expected", "connection from pool")
 	}
-	defer b.db.pool.Put(conn)
 
-	return b.executeWithConn(conn, table, cache)
+	err = b.executeWithConn(ctx, conn, table, cache)
+	b.db.pool.Put(conn)
+	return err
 }
 
-func (b DeleteBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, cache bool) error {
-	opts := getExecOptions()
-	opts.Args = opts.Args[:0]
+func (b DeleteBuilder[T]) executeWithConn(ctx context.Context, conn *pooledConn, table *tableInfo, cache bool) error {
+	scratch := getExecScratch()
 
 	if eq, ok := b.cond.(fastEqualCondition); ok {
-		if col := table.colByName[eq.equalCol()]; col != nil && col.deleteSQL != "" {
-			opts.Args = append(opts.Args, eq.equalArg())
-			var err error
-			if cache {
-				err = sqlitex.Execute(conn, col.deleteSQL, opts)
-			} else {
-				err = sqlitex.ExecuteTransient(conn, col.deleteSQL, opts)
-			}
-			putExecOptions(opts)
+		if col := table.findCol(eq.equalCol()); col != nil && col.deleteSQL != "" {
+			scratch.args = appendNamedArg(scratch.args, eq.equalArg())
+			err := conn.execSingle(ctx, col.deleteSQL, cache, scratch.args)
+			putExecScratch(scratch)
 			if err != nil {
 				return lumo.WrapError(err).
 					Include("dema_table", table.name).
@@ -124,19 +118,14 @@ func (b DeleteBuilder[T]) executeWithConn(conn *sqlite.Conn, table *tableInfo, c
 	qb.WriteString(table.name)
 	qb.WriteString(`" WHERE `)
 	b.cond.writeSQL(qb)
-	opts.Args = b.cond.appendArgs(opts.Args)
+	scratch.args = b.cond.appendArgs(scratch.args)
 	qb.WriteString(`;`)
 
 	querySQL := table.getUpdateSQL(qb)
 	putQueryBuffer(qb)
 
-	var err error
-	if cache {
-		err = sqlitex.Execute(conn, querySQL, opts)
-	} else {
-		err = sqlitex.ExecuteTransient(conn, querySQL, opts)
-	}
-	putExecOptions(opts)
+	err := conn.execSingle(ctx, querySQL, cache, scratch.args)
+	putExecScratch(scratch)
 
 	if err != nil {
 		return lumo.WrapError(err).

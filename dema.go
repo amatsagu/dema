@@ -8,38 +8,37 @@ import (
 	"sync/atomic"
 
 	"github.com/amatsagu/lumo"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/mattn/go-sqlite3"
 )
 
 var memCounter uint64
 
 type DB struct {
 	tablesValue atomic.Pointer[map[reflect.Type]*tableInfo]
-	pool        *sqlitex.Pool
+	pool        *connPool
 	tables      map[reflect.Type]*tableInfo
 	mu          sync.RWMutex
 	closed      bool
 }
 
-type ConnPrepareFunc = sqlitex.ConnPrepareFunc
+type ConnPrepareFunc = func(*sqlite3.SQLiteConn) error
 
 type onConnectionOpt struct {
-	fn sqlitex.ConnPrepareFunc
+	fn ConnPrepareFunc
 }
 
-func OnConnection(fn sqlitex.ConnPrepareFunc) any {
+func OnConnection(fn ConnPrepareFunc) any {
 	return onConnectionOpt{fn: fn}
 }
 
-func chainPrepareConn(prev, next sqlitex.ConnPrepareFunc) sqlitex.ConnPrepareFunc {
+func chainPrepareConn(prev, next ConnPrepareFunc) ConnPrepareFunc {
 	if next == nil {
 		return prev
 	}
 	if prev == nil {
 		return next
 	}
-	return func(conn *sqlite.Conn) error {
+	return func(conn *sqlite3.SQLiteConn) error {
 		if err := prev(conn); err != nil {
 			return err
 		}
@@ -47,10 +46,52 @@ func chainPrepareConn(prev, next sqlitex.ConnPrepareFunc) sqlitex.ConnPrepareFun
 	}
 }
 
+func buildDSN(path string, extraParams []string) string {
+	var dsn string
+	isMem := false
+	if path == ":memory:" {
+		id := atomic.AddUint64(&memCounter, 1)
+		dsn = fmt.Sprintf("file:memdb_%d?mode=memory&cache=shared", id)
+		isMem = true
+	} else {
+		dsn = path
+		if strings.Contains(dsn, "mode=memory") || strings.Contains(dsn, ":memory:") {
+			isMem = true
+		}
+	}
+
+	var params []string
+	for _, p := range extraParams {
+		p = strings.TrimLeft(p, "?&")
+		if p != "" {
+			params = append(params, p)
+		}
+	}
+
+	if !isMem {
+		combined := dsn + "&" + strings.Join(params, "&")
+		hasJournal := strings.Contains(combined, "_journal_mode=") || strings.Contains(combined, "_journal=")
+		isReadOnly := strings.Contains(combined, "mode=ro") || strings.Contains(combined, "immutable=1") || strings.Contains(combined, "immutable=true")
+		if !hasJournal && !isReadOnly {
+			params = append(params, "_journal_mode=WAL")
+		}
+	}
+
+	if len(params) > 0 {
+		sep := "?"
+		if strings.ContainsRune(dsn, '?') {
+			sep = "&"
+		}
+		dsn += sep + strings.Join(params, "&")
+	}
+	return dsn
+}
+
 func Open(path string, opts ...any) (*DB, error) {
 	poolSize := 10
-	var openFlags sqlite.OpenFlags
-	var prepareConn sqlitex.ConnPrepareFunc
+	var dsnOpts []string
+	var prepareConn ConnPrepareFunc
+	var extensions []string
 
 	for _, opt := range opts {
 		switch o := opt.(type) {
@@ -58,34 +99,33 @@ func Open(path string, opts ...any) (*DB, error) {
 			if o > 0 {
 				poolSize = o
 			}
-		case sqlite.OpenFlags:
-			openFlags |= o
-		case sqlitex.ConnPrepareFunc:
-			prepareConn = chainPrepareConn(prepareConn, o)
-		case func(*sqlite.Conn) error:
+		case string:
+			if o != "" {
+				dsnOpts = append(dsnOpts, o)
+			}
+		case ConnPrepareFunc:
 			prepareConn = chainPrepareConn(prepareConn, o)
 		case onConnectionOpt:
 			prepareConn = chainPrepareConn(prepareConn, o.fn)
+		case *sqlite3.SQLiteDriver:
+			if o != nil {
+				if len(o.Extensions) > 0 {
+					extensions = append(extensions, o.Extensions...)
+				}
+				if o.ConnectHook != nil {
+					prepareConn = chainPrepareConn(prepareConn, o.ConnectHook)
+				}
+			}
 		}
 	}
 
-	if openFlags == 0 {
-		openFlags = sqlite.OpenReadWrite | sqlite.OpenCreate | sqlite.OpenWAL | sqlite.OpenURI
+	dsn := buildDSN(path, dsnOpts)
+	drv := &sqlite3.SQLiteDriver{
+		Extensions:  extensions,
+		ConnectHook: prepareConn,
 	}
 
-	if path == ":memory:" {
-		id := atomic.AddUint64(&memCounter, 1)
-		path = fmt.Sprintf("file:memdb_%d?mode=memory&cache=shared", id)
-		openFlags |= sqlite.OpenURI
-	} else if strings.HasPrefix(path, "file:") {
-		openFlags |= sqlite.OpenURI
-	}
-
-	pool, err := sqlitex.NewPool(path, sqlitex.PoolOptions{
-		Flags:       openFlags,
-		PoolSize:    poolSize,
-		PrepareConn: prepareConn,
-	})
+	pool, err := newConnPool(dsn, poolSize, drv)
 	if err != nil {
 		return nil, lumo.WrapError(err).
 			Include("dema_table", "").

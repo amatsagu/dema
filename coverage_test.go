@@ -1,12 +1,18 @@
 package dema
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/amatsagu/lumo"
+	"github.com/mattn/go-sqlite3"
 )
 
 type PtrReceiverEnc struct {
@@ -695,7 +701,7 @@ func TestMoreRemainingBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = sqlitex.Execute(tx.conn, "ROLLBACK;", nil)
+	_, _ = tx.conn.raw.Exec("ROLLBACK;", nil)
 	if err := tx.Commit(); err == nil {
 		t.Fatalf("expected Commit to fail after manual rollback")
 	}
@@ -711,7 +717,7 @@ func TestMoreRemainingBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_ = sqlitex.Execute(tx2.conn, "DROP TABLE tx_drop;", nil)
+	_, _ = tx2.conn.raw.Exec("DROP TABLE tx_drop;", nil)
 	if _, err := tx2.Select[TxDropModel]().Run(false); err == nil {
 		t.Fatalf("expected tx2.Select to fail on dropped table")
 	}
@@ -751,7 +757,7 @@ func TestMoreRemainingBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = sqlitex.Execute(dirtyConn, "BEGIN;", nil)
+	_, _ = dirtyConn.raw.Exec("BEGIN;", nil)
 	db.pool.Put(dirtyConn)
 
 	_, err = db.Transaction(ctx)
@@ -763,7 +769,7 @@ func TestMoreRemainingBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = sqlitex.Execute(cleanConn, "ROLLBACK;", nil)
+	_, _ = cleanConn.raw.Exec("ROLLBACK;", nil)
 	db.pool.Put(cleanConn)
 }
 
@@ -915,5 +921,304 @@ func TestAllTypeScanningAndHooks(t *testing.T) {
 	}
 	if err := db.UpdateRow(ctx, nz3, nz4); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type cgoCovTag struct {
+	text string
+}
+
+func (c cgoCovTag) EncodeDema() (any, error) {
+	return "TAG:" + c.text, nil
+}
+
+func (c *cgoCovTag) DecodeDema(v any) error {
+	if v == nil {
+		c.text = ""
+		return nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return errors.New("expected string for cgoCovTag")
+	}
+	c.text = strings.TrimPrefix(s, "TAG:")
+	return nil
+}
+
+type cgoCovCustomID uint64
+
+func (id cgoCovCustomID) EncodeDema() (any, error) {
+	return int64(id), nil
+}
+
+func (id *cgoCovCustomID) DecodeDema(v any) error {
+	n, ok := v.(int64)
+	if !ok {
+		return errors.New("expected int64 for cgoCovCustomID")
+	}
+	*id = cgoCovCustomID(n)
+	return nil
+}
+
+type cgoCovModel struct {
+	ID      cgoCovCustomID `db:"id,pk"`
+	Flag    bool           `db:"flag"`
+	Raw     []byte         `db:"raw_blob"`
+	OptRaw  *[]byte        `db:"opt_blob"`
+	OptRune *[]rune        `db:"opt_rune"`
+	Tag     cgoCovTag      `db:"tag"`
+	OptTag  *cgoCovTag     `db:"opt_tag"`
+	N1      int            `db:"n1"`
+	N2      int            `db:"n2"`
+	N3      int            `db:"n3"`
+	N4      int            `db:"n4"`
+	N5      int            `db:"n5"`
+}
+
+func TestSqlite3DriverAndDSNOptions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Custom *sqlite3.SQLiteDriver ConnectHook + DSN query string + OnConnection chaining
+	customDrv := &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			return conn.RegisterFunc("double_val", func(x int64) int64 { return x * 2 }, true)
+		},
+	}
+	db, err := Open(
+		"file:cgo_uri_mem_test?mode=memory&cache=shared",
+		2,
+		"?_foreign_keys=on",
+		customDrv,
+		OnConnection(func(conn *sqlite3.SQLiteConn) error {
+			_, execErr := conn.Exec("PRAGMA user_version = 77;", nil)
+			return execErr
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Open with driver + DSN options failed: %v", err)
+	}
+	defer db.Close()
+
+	fk, err := db.RawQuery[int64](ctx, "PRAGMA foreign_keys;", false)
+	if err != nil || len(fk) != 1 || fk[0] != 1 {
+		t.Fatalf("expected foreign_keys=1, got %v (%+v)", err, fk)
+	}
+	uv, err := db.RawQuery[int64](ctx, "PRAGMA user_version;", false)
+	if err != nil || len(uv) != 1 || uv[0] != 77 {
+		t.Fatalf("expected user_version=77, got %v (%+v)", err, uv)
+	}
+	fnRes, err := db.RawQuery[int64](ctx, "SELECT double_val(21);", false)
+	if err != nil || len(fnRes) != 1 || fnRes[0] != 42 {
+		t.Fatalf("expected double_val(21)=42, got %v (%+v)", err, fnRes)
+	}
+
+	// 2. Failing OnConnection hook returns lumo error cleanly
+	var hookCalls int
+	_, err = Open(":memory:", 2, func(conn *sqlite3.SQLiteConn) error {
+		hookCalls++
+		if hookCalls == 2 {
+			return errors.New("hook failure on 2nd conn")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected error from failing OnConnection hook")
+	}
+	var le *lumo.LumoError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *lumo.LumoError, got %T", err)
+	}
+
+	// 3. File DB defaults to WAL, and explicit journal mode overrides
+	tmpDir := t.TempDir()
+	walPath := filepath.Join(tmpDir, "wal.db")
+	walDB, err := Open(walPath)
+	if err != nil {
+		t.Fatalf("Open wal.db failed: %v", err)
+	}
+	jm, err := walDB.RawQuery[string](ctx, "PRAGMA journal_mode;", false)
+	_ = walDB.Close()
+	if err != nil || len(jm) != 1 || !strings.EqualFold(jm[0], "wal") {
+		t.Fatalf("expected default WAL journal_mode, got %v (%+v)", err, jm)
+	}
+
+	delPath := filepath.Join(tmpDir, "del.db")
+	delDB, err := Open(delPath, "_journal_mode=DELETE")
+	if err != nil {
+		t.Fatalf("Open del.db failed: %v", err)
+	}
+	jmDel, err := delDB.RawQuery[string](ctx, "PRAGMA journal_mode;", false)
+	_ = delDB.Close()
+	if err != nil || len(jmDel) != 1 || !strings.EqualFold(jmDel[0], "delete") {
+		t.Fatalf("expected DELETE journal_mode override, got %v (%+v)", err, jmDel)
+	}
+}
+
+func TestConnPoolContentionAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(":memory:", 1)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	// Hold the sole connection
+	c1, err := db.pool.Take(ctx)
+	if err != nil {
+		t.Fatalf("Take c1 failed: %v", err)
+	}
+
+	// 1. Waiter times out without leaking connection
+	tCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if _, err := db.pool.Take(tCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+
+	// 2. Race Put right around waiter cancellation + verify waiter wakeup succeeds
+	done := make(chan *pooledConn, 1)
+	go func() {
+		c, takeErr := db.pool.Take(ctx)
+		if takeErr != nil {
+			t.Errorf("blocked Take failed: %v", takeErr)
+		}
+		done <- c
+	}()
+	time.Sleep(15 * time.Millisecond)
+	db.pool.Put(c1)
+	c2 := <-done
+	if c2 == nil {
+		t.Fatal("expected waiter to receive connection")
+	}
+
+	// 3. Waiter woken up by Close receives errPoolClosed, then Put(c2) closes cleanly
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var closeWaitErr error
+	go func() {
+		defer wg.Done()
+		_, closeWaitErr = db.pool.Take(ctx)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close failed: %v", err)
+	}
+	wg.Wait()
+	if !errors.Is(closeWaitErr, errPoolClosed) {
+		t.Fatalf("expected errPoolClosed on waiter after Close, got %v", closeWaitErr)
+	}
+	// Put after Close must safely close c2 and double-Close must be idempotent
+	db.pool.Put(c2)
+	if err := db.Close(); err != nil {
+		t.Fatalf("second db.Close failed: %v", err)
+	}
+}
+
+func TestSqlite3TypeScanningTxInsertExtraSetAndLumo(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(":memory:", 2)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	// Multi-statement RawExecute with cache=true (exercises isSingleStatement == false)
+	multiSQL := `
+		CREATE TABLE cgo_cov (
+			id INTEGER PRIMARY KEY,
+			flag BOOLEAN NOT NULL,
+			raw_blob BLOB,
+			opt_blob BLOB,
+			opt_rune TEXT,
+			tag TEXT,
+			opt_tag TEXT,
+			n1 INTEGER,
+			n2 INTEGER,
+			n3 INTEGER,
+			n4 INTEGER,
+			n5 INTEGER
+		);
+		INSERT INTO cgo_cov (id, flag, raw_blob, opt_blob, opt_rune, tag, opt_tag, n1, n2, n3, n4, n5)
+		VALUES (1, 1, X'DEADBEEF', X'CAFE', 'αβ', 'TAG:alpha', 'TAG:beta', 1, 2, 3, 4, 5);
+	`
+	if err := db.RawExecute(ctx, multiSQL, true); err != nil {
+		t.Fatalf("multi-statement RawExecute failed: %v", err)
+	}
+	db.Table[cgoCovModel]("cgo_cov", nil, nil, nil)
+
+	idField := NewField[cgoCovModel, cgoCovCustomID]("id")
+	flagField := NewField[cgoCovModel, bool]("flag")
+	n1Field := NewField[cgoCovModel, int]("n1")
+	n2Field := NewField[cgoCovModel, int]("n2")
+	n3Field := NewField[cgoCovModel, int]("n3")
+	n4Field := NewField[cgoCovModel, int]("n4")
+	n5Field := NewField[cgoCovModel, int]("n5")
+
+	// Select back & verify BOOLEAN, []byte, *[]byte, *[]rune, FieldDecoder & *FieldDecoder
+	rows, err := db.Select[cgoCovModel]().Where(Equal(idField, cgoCovCustomID(1))).Run(ctx, true)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("Select failed: %v (%d)", err, len(rows))
+	}
+	got := rows[0]
+	if got.ID != 1 || !got.Flag || !bytes.Equal(got.Raw, []byte{0xDE, 0xAD, 0xBE, 0xEF}) ||
+		got.OptRaw == nil || !bytes.Equal(*got.OptRaw, []byte{0xCA, 0xFE}) ||
+		got.OptRune == nil || string(*got.OptRune) != "αβ" ||
+		got.Tag.text != "alpha" || got.OptTag == nil || got.OptTag.text != "beta" {
+		t.Fatalf("unexpected decoded row: %+v", got)
+	}
+
+	// Update with >4 Set clauses (exercises extra slice path) + returning
+	upd, err := db.Update[cgoCovModel]().
+		Set(n1Field, 10).
+		Set(n2Field, 20).
+		Set(n3Field, 30).
+		Set(n4Field, 40).
+		Set(n5Field, 50).
+		Set(flagField, false).
+		Where(Equal(idField, cgoCovCustomID(1))).
+		Returning(n1Field, n5Field).
+		Run(ctx, true)
+	if err != nil || len(upd) != 1 || upd[0].N1 != 10 || upd[0].N5 != 50 {
+		t.Fatalf("Update >4 Set failed: %v (%+v)", err, upd)
+	}
+
+	// Verify tx.InsertInto single-row and Values chaining (fixes previous bug + tests path)
+	tx, err := db.Transaction(ctx)
+	if err != nil {
+		t.Fatalf("Transaction failed: %v", err)
+	}
+	defer tx.Rollback()
+
+	optB := []byte{0x01, 0x02}
+	optR := []rune("xyz")
+	row2 := cgoCovModel{ID: 2, Flag: true, Raw: []byte{0xAA}, OptRaw: &optB, OptRune: &optR, Tag: cgoCovTag{text: "two"}}
+	if err := tx.InsertInto(row2).Run(true); err != nil {
+		t.Fatalf("tx.InsertInto single failed: %v", err)
+	}
+	row3 := cgoCovModel{ID: 3, Flag: false, Tag: cgoCovTag{text: "three"}}
+	row4 := cgoCovModel{ID: 4, Flag: true, Tag: cgoCovTag{text: "four"}}
+	if err := tx.InsertInto(row3).Values(row4).Run(true); err != nil {
+		t.Fatalf("tx.InsertInto.Values failed: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit failed: %v", err)
+	}
+
+	cnt, err := db.Count[cgoCovModel]().Run(ctx, true)
+	if err != nil || cnt != 4 {
+		t.Fatalf("expected count=4, got %d (%v)", cnt, err)
+	}
+
+	// Verify lumo v1.1.0 error wrapping & logging compatibility
+	_, err = db.Select[User]().Run(ctx, false) // User not registered on this db
+	if err == nil {
+		t.Fatal("expected unregistered table error")
+	}
+	var le *lumo.LumoError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *lumo.LumoError, got %T", err)
+	}
+	le.Include("test_check", "ok")
+	if !strings.Contains(le.Error(), "not registered") {
+		t.Fatalf("unexpected error string: %s", le.Error())
 	}
 }
