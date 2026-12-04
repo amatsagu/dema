@@ -423,7 +423,11 @@ func isScalarType(typ reflect.Type) bool {
 	if typ == nil || typ.Kind() != reflect.Struct {
 		return true
 	}
-	return typ.Implements(decoderType) || reflect.PointerTo(typ).Implements(decoderType)
+	if typ.Implements(decoderType) || reflect.PointerTo(typ).Implements(decoderType) {
+		return true
+	}
+	_, ok := inspectScalarWrapper(typ)
+	return ok
 }
 
 func scanScalar[T any](v driver.Value) (T, error) {

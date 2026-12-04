@@ -70,6 +70,13 @@ func TestScalarWrapper(t *testing.T) {
 	if len(byRole) != 1 || byRole[0].ID.TestSnowflake != 2 {
 		t.Fatalf("unexpected pointer matches: %+v", byRole)
 	}
+	ids, err := db.RawQuery[testUserID](ctx, "SELECT id FROM scalar_wrapper_models ORDER BY id", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0].TestSnowflake != 1 || ids[1].TestSnowflake != 2 {
+		t.Fatalf("unexpected raw ids: %+v", ids)
+	}
 
 	if err := db.Delete[scalarWrapperModel]().Where(Equal(scalarWrapperField.ID, testUserID{TestSnowflake: 1})).Run(ctx, true); err != nil {
 		t.Fatal(err)
@@ -83,5 +90,37 @@ func TestScalarWrapper(t *testing.T) {
 	}
 	if count != 2 {
 		t.Fatalf("count = %d, want 2", count)
+	}
+}
+
+func BenchmarkScalarWrapperCondition(b *testing.B) {
+	id := testUserID{TestSnowflake: 123456789}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = encodeDriverValue(id)
+	}
+}
+
+func BenchmarkScalarWrapperConditionPointer(b *testing.B) {
+	id := testRoleID{TestSnowflake: 123456789}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = encodeDriverValue(&id)
+	}
+}
+
+func BenchmarkPlainScalarCondition(b *testing.B) {
+	id := uint64(123456789)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = encodeDriverValue(id)
+	}
+}
+
+func BenchmarkScalarWrapperConditionSmall(b *testing.B) {
+	id := testUserID{TestSnowflake: 42}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = encodeDriverValue(id)
 	}
 }

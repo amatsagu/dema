@@ -2,6 +2,7 @@ package dema
 
 import (
 	"reflect"
+	"sync"
 	"unsafe"
 )
 
@@ -10,7 +11,25 @@ type scalarWrapperInfo struct {
 	offset uintptr
 }
 
+type scalarWrapperCacheEntry struct {
+	info scalarWrapperInfo
+	ok   bool
+}
+
+var scalarWrapperCache sync.Map
+
 func inspectScalarWrapper(typ reflect.Type) (scalarWrapperInfo, bool) {
+	if cached, ok := scalarWrapperCache.Load(typ); ok {
+		entry := cached.(scalarWrapperCacheEntry)
+		return entry.info, entry.ok
+	}
+
+	info, ok := inspectScalarWrapperSlow(typ)
+	scalarWrapperCache.Store(typ, scalarWrapperCacheEntry{info: info, ok: ok})
+	return info, ok
+}
+
+func inspectScalarWrapperSlow(typ reflect.Type) (scalarWrapperInfo, bool) {
 	if typ.Kind() != reflect.Struct || typ.NumField() != 1 {
 		return scalarWrapperInfo{}, false
 	}
@@ -49,7 +68,35 @@ func unwrapScalarWrapper(value any) (any, bool) {
 		return nil, false
 	}
 
-	return rv.Field(0).Interface(), true
+	return scalarReflectValue(rv.Field(0)), true
+}
+
+func scalarReflectValue(value reflect.Value) any {
+	switch value.Kind() {
+	case reflect.Int, reflect.Int64, reflect.Int32, reflect.Int16, reflect.Int8:
+		v := value.Int()
+		if uint64(v) < 256 {
+			return boxedInt64s[v]
+		}
+		return v
+	case reflect.Uint, reflect.Uint64, reflect.Uint32, reflect.Uint16, reflect.Uint8, reflect.Uintptr:
+		v := value.Uint()
+		if v < 256 {
+			return boxedInt64s[v]
+		}
+		return int64(v)
+	case reflect.Float64, reflect.Float32:
+		return value.Float()
+	case reflect.String:
+		return value.String()
+	case reflect.Bool:
+		if value.Bool() {
+			return boxedTrue
+		}
+		return boxedFalse
+	default:
+		return nil
+	}
 }
 
 func readScalarValue(ptr unsafe.Pointer, kind reflect.Kind) any {

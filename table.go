@@ -178,7 +178,11 @@ func inspectStruct(t reflect.Type, indexPrefix []int, baseOffset uintptr) []*col
 		if !isEnc && !isDec {
 			scalarWrapper, isScalarWrapper = inspectScalarWrapper(elemType)
 			if isScalarWrapper {
-				scanKind = reflect.Invalid
+				if isPtr {
+					scanKind = reflect.Invalid
+				} else {
+					scanKind = scalarWrapper.kind
+				}
 			}
 		}
 
