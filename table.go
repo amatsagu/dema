@@ -46,6 +46,9 @@ type colInfo struct {
 	isRuneSlice            bool
 	isEncoder              bool
 	isDecoder              bool
+	isScalarWrapper        bool
+	scalarKind             reflect.Kind
+	scalarOffset           uintptr
 }
 
 func getModelType[T any]() (reflect.Type, bool) {
@@ -171,21 +174,32 @@ func inspectStruct(t reflect.Type, indexPrefix []int, baseOffset uintptr) []*col
 			scanKind = reflect.Invalid
 		}
 
+		scalarWrapper, isScalarWrapper := scalarWrapperInfo{}, false
+		if !isEnc && !isDec {
+			scalarWrapper, isScalarWrapper = inspectScalarWrapper(elemType)
+			if isScalarWrapper {
+				scanKind = reflect.Invalid
+			}
+		}
+
 		col := &colInfo{
-			name:        colName,
-			fieldName:   field.Name,
-			index:       currIndex,
-			offset:      currOffset,
-			typ:         ft,
-			kind:        elemType.Kind(),
-			elemKind:    elemType.Kind(),
-			scanKind:    scanKind,
-			isPK:        isPK,
-			isOmitZero:  isOmitZero,
-			isPtr:       isPtr,
-			isRuneSlice: isRunes,
-			isEncoder:   isEnc,
-			isDecoder:   isDec,
+			name:            colName,
+			fieldName:       field.Name,
+			index:           currIndex,
+			offset:          currOffset,
+			typ:             ft,
+			kind:            elemType.Kind(),
+			elemKind:        elemType.Kind(),
+			scanKind:        scanKind,
+			isPK:            isPK,
+			isOmitZero:      isOmitZero,
+			isPtr:           isPtr,
+			isRuneSlice:     isRunes,
+			isEncoder:       isEnc,
+			isDecoder:       isDec,
+			isScalarWrapper: isScalarWrapper,
+			scalarKind:      scalarWrapper.kind,
+			scalarOffset:    scalarWrapper.offset,
 		}
 		cols = append(cols, col)
 	}
@@ -409,6 +423,12 @@ func (t *tableInfo) getNonZeroColMask(p unsafe.Pointer) uint64 {
 		fieldPtr := unsafe.Add(p, col.offset)
 		if col.isPtr {
 			if *(*unsafe.Pointer)(fieldPtr) != nil {
+				mask |= (uint64(1) << i)
+			}
+			continue
+		}
+		if col.isScalarWrapper {
+			if !isZeroScalarValue(unsafe.Add(fieldPtr, col.scalarOffset), col.scalarKind) {
 				mask |= (uint64(1) << i)
 			}
 			continue
@@ -1119,6 +1139,17 @@ func (t *tableInfo) buildRawColMapSlow(sql string, cols []string, colsPtr *strin
 
 func (col *colInfo) extractValue(base unsafe.Pointer) (any, error) {
 	fieldPtr := unsafe.Add(base, col.offset)
+
+	if col.isScalarWrapper {
+		if col.isPtr {
+			ptr := *(*unsafe.Pointer)(fieldPtr)
+			if ptr == nil {
+				return nil, nil
+			}
+			return readScalarValue(unsafe.Add(ptr, col.scalarOffset), col.scalarKind), nil
+		}
+		return readScalarValue(unsafe.Add(fieldPtr, col.scalarOffset), col.scalarKind), nil
+	}
 
 	if col.isPtr {
 		ptr := *(*unsafe.Pointer)(fieldPtr)

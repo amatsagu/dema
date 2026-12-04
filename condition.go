@@ -144,6 +144,9 @@ func encodeOtherValue(v any) any {
 		}
 		return *val
 	default:
+		if scalar, ok := unwrapScalarWrapper(v); ok {
+			return encodeValue(scalar)
+		}
 		rv := reflect.ValueOf(v)
 		if rv.Kind() == reflect.Pointer {
 			if rv.IsNil() {
@@ -364,6 +367,9 @@ func encodeOtherDriverValue(v any) any {
 		}
 		return *val
 	default:
+		if scalar, ok := unwrapScalarWrapper(v); ok {
+			return encodeDriverValue(scalar)
+		}
 		rv := reflect.ValueOf(v)
 		switch rv.Kind() {
 		case reflect.Pointer:

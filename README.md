@@ -87,7 +87,7 @@ type Product struct {
 
 **Hooks:** `db.Table[T](name, onInsert, onUpdate, onDelete)` - each is `func(*T) error` or `nil`
 
-**Custom types:** implement `FieldEncoder` (`EncodeDema() (any, error)`) and/or `FieldDecoder` (`DecodeDema(any) error`)
+**Custom types:** implement `FieldEncoder` (`EncodeDema() (any, error)`) and/or `FieldDecoder` (`DecodeDema(any) error`). Structs with exactly one exported anonymous scalar field (for example typed snowflake wrappers) are stored as that scalar automatically.
 
 ## Conditions
 

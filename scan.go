@@ -163,6 +163,17 @@ func scanColVal(v driver.Value, col *colInfo, base unsafe.Pointer) error {
 		return nil
 	}
 
+	if col.isScalarWrapper {
+		if col.isPtr {
+			elem := reflect.New(col.typ.Elem())
+			writeScalarValue(unsafe.Add(elem.UnsafePointer(), col.scalarOffset), col.scalarKind, v)
+			*(*unsafe.Pointer)(fieldPtr) = elem.UnsafePointer()
+			return nil
+		}
+		writeScalarValue(unsafe.Add(fieldPtr, col.scalarOffset), col.scalarKind, v)
+		return nil
+	}
+
 	if col.isPtr {
 		switch col.elemKind {
 		case reflect.String:
@@ -551,6 +562,14 @@ func scanScalarReflect(v driver.Value, val reflect.Value) error {
 		if dec, ok := val.Addr().Interface().(FieldDecoder); ok {
 			return dec.DecodeDema(v)
 		}
+	}
+
+	if _, ok := inspectScalarWrapper(val.Type()); ok {
+		inner := val.Field(0)
+		if !inner.CanSet() {
+			return fmt.Errorf("scalar wrapper %s is not settable", val.Type())
+		}
+		return scanScalarReflect(v, inner)
 	}
 
 	switch val.Kind() {
