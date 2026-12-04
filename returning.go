@@ -743,6 +743,47 @@ func (b InsertBuilder[T]) Run(ctx context.Context, cache bool) error {
 	return b.db.Insert(ctx, b.rows, cache)
 }
 
+// RunBatch inserts all builder rows using one multi-row INSERT when every row
+// has the same insert-column mask. Rows with mixed omitzero masks, default-only
+// rows, or a single row fall back to per-row insertion.
+func (b InsertBuilder[T]) RunBatch(ctx context.Context, cache bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if b.hasSingle {
+		return b.Run(ctx, cache)
+	}
+	if len(b.rows) == 0 {
+		return nil
+	}
+
+	table := b.table
+	typ, _ := getModelType[T]()
+	if table == nil {
+		var err error
+		table, err = b.db.getTableInfo(typ)
+		if err != nil {
+			return err
+		}
+	}
+
+	_, _, rowVals, err := parseContextCacheAndRows([]any{b.rows})
+	if err != nil || len(rowVals) == 0 {
+		return err
+	}
+
+	conn, err := b.db.pool.Take(ctx)
+	if err != nil {
+		return lumo.WrapError(err).
+			Include("dema_table", table.name).
+			Include("dema_operation", "INSERT").
+			Include("dema_expected", "connection from pool")
+	}
+	err = executeInsertRowValsBatch(ctx, conn, table, rowVals, cache)
+	b.db.pool.Put(conn)
+	return err
+}
+
 type InsertReturningBuilder[T any] struct {
 	builder   InsertBuilder[T]
 	col0      string

@@ -64,11 +64,19 @@ type sqlPlan struct {
 	cols []*colInfo
 }
 
+type insertBatchKey struct {
+	mask uint64
+	rows int
+}
+
+const maxCachedInsertBatchPlans = 64
+
 type tableInfo struct {
 	typ                       reflect.Type
 	colByName                 map[string]*colInfo
 	colByLowerName            map[string]*colInfo
 	insertPlans               atomic.Pointer[map[uint64]*sqlPlan]
+	insertBatchPlans          atomic.Pointer[map[insertBatchKey]*sqlPlan]
 	insertReturningPlans      atomic.Pointer[map[uint64]*sqlPlan]
 	upsertPlans               atomic.Pointer[map[uint64]*sqlPlan]
 	updateRowPlans            atomic.Pointer[map[uint64]*sqlPlan]
@@ -499,6 +507,85 @@ func (t *tableInfo) getNonZeroColMask(p unsafe.Pointer) uint64 {
 		}
 	}
 	return mask
+}
+
+func (t *tableInfo) getInsertBatchPlan(mask uint64, rows int) (string, []*colInfo) {
+	if mask == 0 || rows <= 0 {
+		return "", nil
+	}
+	key := insertBatchKey{mask: mask, rows: rows}
+	if p := t.insertBatchPlans.Load(); p != nil {
+		if plan, ok := (*p)[key]; ok {
+			return plan.sql, plan.cols
+		}
+	}
+	return t.buildInsertBatchPlanSlow(key)
+}
+
+//go:noinline
+func (t *tableInfo) buildInsertBatchPlanSlow(key insertBatchKey) (string, []*colInfo) {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+
+	p := t.insertBatchPlans.Load()
+	var current map[insertBatchKey]*sqlPlan
+	if p != nil {
+		current = *p
+		if plan, ok := current[key]; ok {
+			return plan.sql, plan.cols
+		}
+	}
+
+	var activeCols []*colInfo
+	for i, col := range t.allCols {
+		if (key.mask & (uint64(1) << i)) != 0 {
+			activeCols = append(activeCols, col)
+		}
+	}
+	if len(activeCols) == 0 {
+		return "", nil
+	}
+
+	var sb strings.Builder
+	sb.Grow(96 + len(activeCols)*8 + key.rows*len(activeCols)*3)
+	sb.WriteString(`INSERT INTO "`)
+	sb.WriteString(t.name)
+	sb.WriteString(`" (`)
+	for i, col := range activeCols {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(`"`)
+		sb.WriteString(col.name)
+		sb.WriteString(`"`)
+	}
+	sb.WriteString(") VALUES ")
+	for r := 0; r < key.rows; r++ {
+		if r > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('(')
+		for i := range activeCols {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteByte('?')
+		}
+		sb.WriteByte(')')
+	}
+	sb.WriteByte(';')
+
+	sql := sb.String()
+	plan := &sqlPlan{sql: sql, cols: activeCols}
+	if len(current) < maxCachedInsertBatchPlans {
+		newMap := make(map[insertBatchKey]*sqlPlan, len(current)+1)
+		for k, v := range current {
+			newMap[k] = v
+		}
+		newMap[key] = plan
+		t.insertBatchPlans.Store(&newMap)
+	}
+	return sql, activeCols
 }
 
 func (t *tableInfo) getInsertPlan(mask uint64) (string, []*colInfo) {

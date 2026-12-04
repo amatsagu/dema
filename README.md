@@ -98,10 +98,17 @@ type Product struct {
 | `Lesser(field, val)` | `col < ?` |
 | `Within(field, vals...)` | `col IN (?, ...)` |
 | `NotWithin(field, vals...)` | `col NOT IN (?, ...)` |
+| `Value(field, val)` | `col = <literal>` (scalar values; useful for partial indexes) |
+| `NotValue(field, val)` | `col != <literal>` (scalar values; useful for partial indexes) |
 | `Range(field, min, max)` | `col BETWEEN ? AND ?` |
 | `OutsideRange(field, min, max)` | `col NOT BETWEEN ? AND ?` |
 | `And(a, b)` | `(a) AND (b)` |
 | `Or(a, b)` | `(a) OR (b)` |
+
+`Value` and `NotValue` inline supported scalar literals instead of binding a
+parameter. This lets SQLite use partial indexes whose predicates contain
+literal constants, such as `WHERE required_user_id != 0`. Unsupported values
+fall back to a bound parameter while preserving the same comparison semantics.
 
 ## Select
 
@@ -139,7 +146,17 @@ db.Insert(ctx, User{ID: 1, Name: "Alice", Age: 25})                 // single
 db.Insert(ctx, user1, user2, user3)                                  // multiple
 db.Insert(ctx, []User{{ID: 4, Name: "D"}, {ID: 5, Name: "E"}})      // slice
 db.Upsert(ctx, User{ID: 1, Name: "Updated", Age: 26})               // insert or update on PK conflict
+
+// Batch insert: one multi-row INSERT when every row has the same insert mask.
+db.InsertInto(users...).RunBatch(ctx, true)
+
+// Inside a transaction (no ctx argument).
+tx.InsertInto(users...).RunBatch(true)
 ```
+
+`RunBatch` is an opt-in fast path. It falls back to normal per-row insertion
+when the batch contains a single row, rows with different `omitzero` masks, or
+default-only rows.
 
 ## Update
 

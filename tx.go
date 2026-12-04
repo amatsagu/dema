@@ -665,6 +665,35 @@ func (b TxInsertBuilder[T]) Run(cache bool) error {
 	return b.tx.Insert(b.builder.rows, cache)
 }
 
+// RunBatch is the transaction variant of InsertBuilder.RunBatch.
+func (b TxInsertBuilder[T]) RunBatch(cache bool) error {
+	if err := b.tx.checkActive(); err != nil {
+		return err
+	}
+	if b.builder.hasSingle {
+		return b.Run(cache)
+	}
+	if len(b.builder.rows) == 0 {
+		return nil
+	}
+
+	table := b.builder.table
+	typ, _ := getModelType[T]()
+	if table == nil {
+		var err error
+		table, err = b.tx.db.getTableInfo(typ)
+		if err != nil {
+			return err
+		}
+	}
+
+	_, _, rowVals, err := parseContextCacheAndRows([]any{b.builder.rows})
+	if err != nil || len(rowVals) == 0 {
+		return err
+	}
+	return executeInsertRowValsBatch(b.tx.ctx, b.tx.conn, table, rowVals, cache)
+}
+
 type TxInsertReturningBuilder[T any] struct {
 	tx      *Tx
 	builder InsertReturningBuilder[T]

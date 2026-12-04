@@ -1312,3 +1312,59 @@ func BenchmarkCount_Raw(b *testing.B)         { BenchmarkCount_Cached_Raw(b) }
 func BenchmarkCount_Dema(b *testing.B)        { BenchmarkCount_Cached_Dema(b) }
 func BenchmarkDelete_Raw(b *testing.B)        { BenchmarkDelete_Cached_Raw(b) }
 func BenchmarkDelete_Dema(b *testing.B)       { BenchmarkDelete_Cached_Dema(b) }
+
+func BenchmarkInsertBatch_Dema(b *testing.B) {
+	db, _ := setupBenchDB(b)
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+
+	const rowCount = 250
+	rows := make([]User, rowCount)
+	for i := range rows {
+		rows[i] = User{Name: "Batch", Age: 20 + i, Active: true, Score: float64(i)}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		tx, err := db.Transaction(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := tx.InsertInto(rows...).RunBatch(true); err != nil {
+			_ = tx.Rollback()
+			b.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkInsertBatch_PerRow_Dema(b *testing.B) {
+	db, _ := setupBenchDB(b)
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+
+	const rowCount = 250
+	rows := make([]User, rowCount)
+	for i := range rows {
+		rows[i] = User{Name: "PerRow", Age: 20 + i, Active: true, Score: float64(i)}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		tx, err := db.Transaction(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := tx.InsertInto(rows...).Run(true); err != nil {
+			_ = tx.Rollback()
+			b.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

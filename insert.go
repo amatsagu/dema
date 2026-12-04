@@ -239,6 +239,94 @@ func executeInsertRowVals(ctx context.Context, conn *pooledConn, table *tableInf
 	return nil
 }
 
+const maxInsertBatchArgs = 30000
+
+func executeInsertRowValsBatch(ctx context.Context, conn *pooledConn, table *tableInfo, rows []reflect.Value, cache bool) error {
+	if len(rows) == 0 {
+		return nil
+	}
+
+	for i := range rows {
+		if table.onInsert != nil {
+			rowPtr := reflect.New(table.typ)
+			rowPtr.Elem().Set(rows[i])
+			if err := table.onInsert(rowPtr.Interface()); err != nil {
+				return lumo.WrapError(err).
+					Include("dema_table", table.name).
+					Include("dema_operation", "INSERT").
+					Include("dema_expected", "onInsert hook validation")
+			}
+			rows[i] = rowPtr.Elem()
+		}
+		if !rows[i].CanAddr() {
+			addr := reflect.New(rows[i].Type()).Elem()
+			addr.Set(rows[i])
+			rows[i] = addr
+		}
+	}
+
+	if len(rows) == 1 {
+		return executeInsertSingle(ctx, conn, table, rows[0].Addr().UnsafePointer(), cache)
+	}
+
+	mask := table.getNonZeroColMask(rows[0].Addr().UnsafePointer())
+	for i := 1; i < len(rows); i++ {
+		if table.getNonZeroColMask(rows[i].Addr().UnsafePointer()) != mask {
+			return executeInsertRowVals(ctx, conn, table, rows, cache)
+		}
+	}
+	if mask == 0 {
+		return executeInsertRowVals(ctx, conn, table, rows, cache)
+	}
+
+	_, cols := table.getInsertPlan(mask)
+	if len(cols) == 0 {
+		return executeInsertRowVals(ctx, conn, table, rows, cache)
+	}
+	maxRows := maxInsertBatchArgs / len(cols)
+	if maxRows < 1 {
+		maxRows = 1
+	}
+
+	scratch := getExecScratch()
+	defer putExecScratch(scratch)
+
+	for start := 0; start < len(rows); start += maxRows {
+		end := min(start+maxRows, len(rows))
+		chunk := rows[start:end]
+		sql, _ := table.getInsertBatchPlan(mask, len(chunk))
+		if sql == "" {
+			return executeInsertRowVals(ctx, conn, table, rows, cache)
+		}
+
+		args := scratch.args[:0]
+		for i := range chunk {
+			p := chunk[i].Addr().UnsafePointer()
+			for _, col := range cols {
+				val, err := col.extractValue(p)
+				if err != nil {
+					return lumo.WrapError(err).
+						Include("dema_table", table.name).
+						Include("dema_column", col.name).
+						Include("dema_operation", "INSERT").
+						Include("dema_expected", "batch field value extraction")
+				}
+				args = appendNamedArg(args, val)
+			}
+		}
+		scratch.args = args
+
+		if err := conn.execSingle(ctx, sql, cache, args); err != nil {
+			return lumo.WrapError(err).
+				Include("dema_table", table.name).
+				Include("dema_operation", "INSERT").
+				Include("dema_sql", formatErrSQL(sql)).
+				Include("dema_expected", "batch row insertion")
+		}
+	}
+	return nil
+}
+
 // Persists rows or updates non-primary-key fields on conflict with primary keys.
 func (db *DB) Upsert(args ...any) error {
 	if len(args) == 0 {
