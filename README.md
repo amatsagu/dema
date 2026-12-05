@@ -195,9 +195,6 @@ All operations share a single connection; context is bound at creation.
 tx, _ := db.Transaction(ctx)
 defer tx.Rollback() // no-op if committed
 
-// Write transactions can take SQLite's write lock up front.
-tx, _ = db.ImmediateTransaction(ctx)
-
 tx.Insert(User{ID: 10, Name: "TxUser"})
 
 rows, _ := tx.Select[User]().
@@ -211,10 +208,6 @@ tx.Delete[User]().Where(dema.Equal(UserID, 10)).Run(false)
 
 tx.Commit()
 ```
-
-`ImmediateTransaction` issues `BEGIN IMMEDIATE`, acquiring SQLite's write
-lock before the first statement. Prefer it for write-heavy transactions so a
-deferred lock upgrade cannot fail after the transaction has started.
 
 Tx mirrors DB: `Select`, `Count`, `Insert`, `InsertInto`, `Upsert`, `Update`, `UpdateRow`, `Delete`, `RawQuery`, `RawExecute`
 
