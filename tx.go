@@ -18,6 +18,17 @@ type Tx struct {
 }
 
 func (db *DB) Transaction(ctx context.Context) (*Tx, error) {
+	return db.beginTransaction(ctx, "BEGIN;", "BEGIN")
+}
+
+// ImmediateTransaction starts a transaction that takes SQLite's write lock
+// before the first statement. Use it for write transactions to avoid a
+// deferred lock upgrade failing after the transaction has already started.
+func (db *DB) ImmediateTransaction(ctx context.Context) (*Tx, error) {
+	return db.beginTransaction(ctx, "BEGIN IMMEDIATE;", "BEGIN IMMEDIATE")
+}
+
+func (db *DB) beginTransaction(ctx context.Context, statement, operation string) (*Tx, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -29,11 +40,11 @@ func (db *DB) Transaction(ctx context.Context) (*Tx, error) {
 			Include("dema_expected", "connection from pool")
 	}
 
-	if err := conn.execSingle(ctx, "BEGIN;", false, nil); err != nil {
+	if err := conn.execSingle(ctx, statement, false, nil); err != nil {
 		db.pool.Put(conn)
 		return nil, lumo.WrapError(err).
-			Include("dema_operation", "BEGIN").
-			Include("dema_sql", "BEGIN;").
+			Include("dema_operation", operation).
+			Include("dema_sql", statement).
 			Include("dema_expected", "successful transaction start")
 	}
 
